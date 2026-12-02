@@ -1,0 +1,33 @@
+#!/bin/bash
+#
+# install-xbps-static - get the xbps tools on a machine that is not Void (the hourly watcher and the self-test job
+# run on plain Ubuntu). Void publishes a static build of xbps for exactly this.
+#
+# Usage: install-xbps-static [directory, default /opt/xbps]
+# Prints the directory to put on PATH (and appends it to $GITHUB_PATH when that exists).
+# Env: XBPS_STATIC_URL (default the official static tarball; any curl-readable URL, file:// works for tests)
+# The tarball ships tools as usr/bin/xbps-<tool>.static (older ones without the suffix): both layouts are handled.
+# Exit 0 = tools available, 1 = not.
+
+dir="${1:-/opt/xbps}"
+: "${XBPS_STATIC_URL:=https://repo-default.voidlinux.org/static/xbps-static-latest.x86_64-musl.tar.xz}"
+if command -v xbps-install >/dev/null 2>&1 && command -v xbps-create >/dev/null 2>&1; then echo "xbps tools already available" >&2; exit 0; fi
+mkdir -p "$dir/extract" "$dir/bin" || exit 1
+ok=0
+for i in 1 2 3; do
+    if curl -fsSL --retry 2 "$XBPS_STATIC_URL" | tar -xJ -C "$dir/extract"; then ok=1; break; fi
+    sleep $((i * 5))
+done
+[ "$ok" = 1 ] || { echo "install-xbps-static: download failed" >&2; exit 1; }
+for f in "$dir"/extract/usr/bin/xbps-* "$dir"/extract/bin/xbps-*; do
+    [ -f "$f" ] || continue
+    n="${f##*/}"; n="${n%.static}"
+    ln -sf "$f" "$dir/bin/$n"
+done
+export PATH="$dir/bin:$PATH"
+for t in xbps-install xbps-query xbps-rindex xbps-create; do
+    command -v "$t" >/dev/null 2>&1 || { echo "install-xbps-static: $t missing after extraction" >&2; exit 1; }
+done
+echo "$dir/bin"
+[ -n "$GITHUB_PATH" ] && echo "$dir/bin" >> "$GITHUB_PATH"
+exit 0

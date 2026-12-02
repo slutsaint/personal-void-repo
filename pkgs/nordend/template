@@ -8,10 +8,10 @@ archs="x86_64"
 build_style=cmake
 # NORDEND_WERROR: a newer compiler's new warning must not break the package
 configure_args="-DNORDEND_BUILD_TESTS=OFF -DNORDEND_WERROR=OFF"
-hostmakedepends="pkgconf wayland-devel"
+hostmakedepends="pkgconf wayland-devel gettext"
 makedepends="wayland-devel wayland-protocols libglvnd-devel libxkbcommon-devel
  harfbuzz-devel freetype-devel fontconfig-devel tomlplusplus-devel
- libwebp-devel libjxl-devel zlib-devel sdbus-c++-devel"
+ libwebp-devel libjxl-devel pcre2-devel zlib-devel sdbus-c++-devel"
 # MIME types from shared-mime-info's database; udisks2 (disks in the sidebar)
 # and xdg-desktop-portal (desktop colours) are used when present
 depends="shared-mime-info hicolor-icon-theme"

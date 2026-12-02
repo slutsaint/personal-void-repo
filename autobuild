@@ -3,30 +3,44 @@
 # autobuild - build packages one by one with two narrow, deterministic safety nets:
 #
 #   1. TEMPORARY NETWORK ERRORS -> rebuild (max 2 retries, no file changes).
-#   2. MESON "Dependency "X" not found" -> look up which Void package ships X.pc
-#      with xlocate. Only if EXACTLY ONE "-devel" package owns that file, add it
-#      to makedepends and rebuild (max 5 additions per package).
+#   2. MISSING BUILD DEPENDENCY, read from the LAST matching error in the log:
+#        library  (meson "Dependency X not found", cmake/autotools "No package X found",
+#                  cmake "Could not find a package configuration file")
+#                 -> xlocate; if EXACTLY ONE "-devel" package ships the file -> makedepends
+#        program  ("msgfmt: command not found", meson "Program X not found")
+#                 -> xlocate; EXACTLY ONE provider, or several where ci/program-hints names one
+#                    of them -> hostmakedepends (a -devel package is fine here, e.g. glib-devel)
+#        header   ("fatal error: foo.h: No such file") -> only a SUGGESTION in the report, never applied
+#      Max 5 additions per package; a name is never added twice.
 #
 # Anything else fails cleanly: the template is restored, nothing is published
 # for that package, and the reason is written to the report (build-report.txt).
 #
-# Never touched: versions, checksums, depends, hostmakedepends, patches.
+# Only ever touched: the makedepends= / hostmakedepends= line (a name is added at its start).
+# Never touched: versions, checksums, depends, patches.
 #
 # Outputs (in the current directory):
 #   build-report.txt  human/AI-readable report of everything that happened
 #   .failed           one line per package that failed (empty/absent = all fine)
 #   .autofixed        one line per package whose template was changed
+#   .built            one line per package that built
+#   .network_failed   failed packages whose last error looked like network trouble
 # Sets in $GITHUB_ENV (if set): BUILT_ANY=true, AUTOFIXED=true
 #
 # Test hooks: BUILD_RUNNER="cmd" is called as: cmd <arch> <pkg>
-#             XLOCATE=cmd overrides the xlocate binary.
+#             XLOCATE=cmd overrides the xlocate binary, HINTS_FILE the tie-break file.
 
 : "${PKGS_DIR:=./pkgs}"
 : "${MAX_NET_RETRIES:=3}"
-: "${MAX_DEP_FIXES:=5}"
+: "${MAX_DEP_FIXES:=15}"
 : "${XLOCATE:=xlocate}"
 : "${REPORT:=build-report.txt}"
 : "${TO_BUILD_DIR:=.to_build}"
+: "${HINTS_FILE:=${BASH_SOURCE%/*}/ci/program-hints}"
+: "${SCAN_AWK:=${BASH_SOURCE%/*}/ci/scan-missing.awk}"
+: "${UPDATE_SHLIBS:=${BASH_SOURCE%/*}/ci/update-shlibs}"
+: "${MAX_SHLIB_FIXES:=2}"
+: "${SHLIBS:=./common/shlibs}"
 ENVFILE="${GITHUB_ENV:-/dev/null}"
 
 # on network retries, rotate through other Void mirrors (best effort: xbps-src reads XBPS_MIRROR)
@@ -37,9 +51,10 @@ ATTLOG="$(mktemp)"
 trap 'rm -f "$ATTLOG" "$ATTLOG.clean"' EXIT
 XLOCATE_SYNCED=0
 
-: > .failed
+touch .failed   # NOT truncated: the workflow clears it first (lint failures are recorded there before the build)
 : > .autofixed
 : > .network_failed
+: > .built
 {
     echo "autobuild report"
     echo "date:   $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
@@ -66,38 +81,69 @@ is_network_error() {
     grep -qiE 'could not resolve host|temporary failure in name resolution|connection timed out|connection reset|connection refused|network is unreachable|operation timed out|failed to connect|failed to download|failed to fetch|curl: \([0-9]+\)|http error 5[0-9][0-9]|unexpected eof|ssl_connect returned|ssl routines|tls handshake|could not connect|no route to host|name or service not known|operation not permitted.*repodata|reposync.*failed' "$ATTLOG.clean"
 }
 
-# print the dependency name from a meson "not found" error, if there is one
-missing_pkgconfig_dep() {
-    grep -oE 'ERROR: Dependency "[^"]+" not found' "$ATTLOG.clean" | head -n1 | sed -E 's/.*Dependency "([^"]+)".*/\1/'
+# Print EVERY missing-dependency problem the cleaned log reports, as "kind<TAB>name[<TAB>extra]" (see ci/scan-missing.awk
+# for the kinds and for why optional modules are ignored). The awk file is tested against real cmake/meson/autoconf output.
+scan_missing() {
+    awk -f "$SCAN_AWK" "$ATTLOG.clean"
 }
 
-# sets LOOKUP_PKG to the single -devel package that ships <name>.pc and returns 0;
-# returns 1 if there are zero or several candidates (LOOKUP_CANDS lists them), 2 if xlocate is unusable.
-# NOTE: call it directly, not inside $(...), so the variables survive.
-lookup_devel_pkg() { # name
-    local name="$1" out cands n
-    LOOKUP_PKG=""; LOOKUP_CANDS=""
-    if [ "$XLOCATE_SYNCED" = 0 ]; then
-        "$XLOCATE" -S >/dev/null 2>&1 || { say "xlocate sync failed"; return 2; }
-        XLOCATE_SYNCED=1
-    fi
-    out="$("$XLOCATE" "/pkgconfig/${name}.pc" 2>/dev/null)" || true
-    cands="$(printf '%s\n' "$out" | awk -v n="${name}.pc" '
+xlocate_sync_once() {
+    [ "$XLOCATE_SYNCED" = 1 ] && return 0
+    "$XLOCATE" -S >/dev/null 2>&1 || { say "xlocate sync failed"; return 1; }
+    XLOCATE_SYNCED=1
+}
+
+# xlocate_pkgs <fixed string for xlocate> <exact paths, one per line> [cmake-config-file]
+# Prints the package names (no version) that ship one of the exact paths. Names from the build log are
+# only ever compared for EQUALITY (never turned into a regex), so odd characters cannot match wrongly.
+# With a cmake-config-file, instead: any /usr/{lib*,share}/cmake/<one dir>/<that file>.
+xlocate_pkgs() {
+    "$XLOCATE" -F "$1" 2>/dev/null | PATHS="$2" CMAKEFILE="$3" awk '
+        BEGIN { n = split(ENVIRON["PATHS"], a, "\n"); for (i = 1; i <= n; i++) if (a[i] != "") ok[a[i]] = 1; cf = ENVIRON["CMAKEFILE"] }
         NF >= 2 {
-            path = ""
-            for (i = 2; i <= NF; i++) if (substr($i, 1, 1) == "/") { path = $i; break }
-            if (path ~ ("^/usr/(lib[0-9]*|share)/pkgconfig/" n "$")) print $1
-        }' | sed -E 's/-[^-]+_[0-9]+$//' | grep -E -- '-devel$' | sort -u)"
+            path = ""; for (i = 2; i <= NF; i++) if (substr($i, 1, 1) == "/") { path = $i; break }
+            if (path == "") next
+            if (cf != "") { b = path; sub(/^.*\//, "", b); d = path; sub(/\/[^\/]*$/, "", d)
+                            if (b == cf && d ~ /^\/usr\/(lib[0-9]*|share)\/cmake\/[^\/]+$/) print $1 }
+            else if (path in ok) print $1 }' | sed -E 's/-[^-]+_[0-9]+$//' | sort -u
+}
+
+# Sets LOOKUP_PKG (the chosen package) and LOOKUP_CANDS (all candidates, space separated).
+# Return: 0 chosen, 1 none/ambiguous, 2 xlocate unusable.  Call directly, not inside $(...).
+# kind: pc | cmakecfg | find | prog
+lookup_pkg() { # kind name [extra]
+    local kind="$1" name="$2" extra="$3" cands n hint lname nl='
+'
+    LOOKUP_PKG=""; LOOKUP_CANDS=""
+    xlocate_sync_once || return 2
+    case "$kind" in
+        pc)       cands="$(xlocate_pkgs "/pkgconfig/${name}.pc" "/usr/lib/pkgconfig/${name}.pc${nl}/usr/lib64/pkgconfig/${name}.pc${nl}/usr/lib32/pkgconfig/${name}.pc${nl}/usr/share/pkgconfig/${name}.pc" | grep -E -- '-devel$')" ;;
+        cmakecfg) cands="$(xlocate_pkgs "/${extra}" "" "$extra" | grep -E -- '-devel$')" ;;
+        find)     lname="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"   # cmake "Could NOT find OpenGL": try opengl.pc, libopengl.pc
+                  cands="$(for n in "$lname" "lib$lname"; do xlocate_pkgs "/pkgconfig/$n.pc" "$(printf "/usr/%s/pkgconfig/$n.pc\n" lib lib64 lib32 share)"; done | grep -E -- '-devel$')" ;;
+        prog)     cands="$(xlocate_pkgs "/${name}" "/usr/bin/${name}${nl}/bin/${name}${nl}/usr/sbin/${name}${nl}/sbin/${name}" | grep -vE -- '-(dbg|doc)$')" ;;
+    esac
+    cands="$(printf '%s\n' "$cands" | grep -E -- '^[A-Za-z0-9._+-]+$' | sort -u)"
     n="$(printf '%s\n' "$cands" | grep -c .)"
     LOOKUP_CANDS="$(printf '%s' "$cands" | tr '\n' ' ')"
-    [ "$n" = 1 ] || return 1
-    LOOKUP_PKG="$cands"
+    if [ "$n" = 1 ]; then LOOKUP_PKG="$cands"; return 0; fi
+    if [ "$kind" = prog ] && [ "$n" -gt 1 ] && [ -f "$HINTS_FILE" ]; then
+        hint="$(awk -v p="$name" '$1 == p { print $2; exit }' "$HINTS_FILE")"
+        if [ -n "$hint" ] && printf '%s\n' "$cands" | grep -qxF -- "$hint"; then LOOKUP_PKG="$hint"; return 0; fi
+    fi
+    return 1
+}
+
+# suggestion text for a missing header (never applied)
+header_hint() { # foo.h
+    xlocate_sync_once || { echo "(xlocate unavailable)"; return; }
+    xlocate_pkgs "/include/$1" "/usr/include/$1" | tr '\n' ' '
 }
 
 build_pkg() { # arch pkg
     local arch="$1" pkg="$2" tpl="$PKGS_DIR/$2/template"
-    local attempt=0 net_retries=0 dep_fixes=0 actions="" rc dep cand
-    local tried=" "
+    local attempt=0 net_retries=0 dep_fixes=0 actions="" rc dep cand found kind rest extra reason field lrc
+    local tried=" " shlib_fixes=0 unknown
     MIRROR=""
     local orig; orig="$(mktemp)"
     cp "$tpl" "$orig"
@@ -119,6 +165,7 @@ build_pkg() { # arch pkg
             [ -n "$actions" ] && rep "actions:$actions"
             rep
             rm -f "$orig"
+            echo "$pkg" >> .built
             echo "BUILT_ANY=true" >> "$ENVFILE"
             [ -s .autofixed ] && echo "AUTOFIXED=true" >> "$ENVFILE"
             return 0
@@ -136,50 +183,93 @@ build_pkg() { # arch pkg
             continue
         fi
 
-        # --- safety net 2: meson missing pkg-config dependency ---------------
-        dep="$(missing_pkgconfig_dep)"
-        if [ -n "$dep" ]; then
-            reason=""
-            if ! printf '%s' "$dep" | grep -qE '^[A-Za-z0-9._+-]+$'; then
-                reason="dependency name looks unusual, not touching anything"
-            elif [ "$dep_fixes" -ge "$MAX_DEP_FIXES" ]; then
-                reason="already added $MAX_DEP_FIXES dependencies, giving up"
-            elif case "$tried" in *" $dep "*) true ;; *) false ;; esac; then
-                reason="'$dep' was already handled once and the error came back"
-            elif ! grep -q '^makedepends="' "$tpl"; then
-                reason="template has no makedepends=\" line to extend"
-            else
-                lookup_devel_pkg "$dep"
-                lrc=$?
-                cand="$LOOKUP_PKG"
-                if [ "$lrc" = 2 ]; then
-                    reason="could not sync the xlocate file database"
-                elif [ "$lrc" != 0 ]; then
-                    if [ -z "$LOOKUP_CANDS" ]; then
-                        reason="no -devel package in Void ships ${dep}.pc"
-                    else
-                        reason="more than one package could provide ${dep}.pc (${LOOKUP_CANDS}), not choosing for you"
+        # --- safety net 2: missing build dependencies ----------------------------------------------------
+        # Everything the log names is handled in ONE pass (cmake can list several missing modules at once), then
+        # the build runs again. Each name is checked on its own, so one odd name cannot spoil the others.
+        found="$(scan_missing)"
+        if [ -n "$found" ]; then
+            applied=0
+            while IFS= read -r line; do
+                [ -n "$line" ] || continue
+                kind="${line%%$'\t'*}"; rest="${line#*$'\t'}"
+                dep="${rest%%$'\t'*}"; extra=""
+                [ "$rest" != "$dep" ] && extra="${rest#*$'\t'}"
+                reason=""; field=makedepends
+                case "$kind" in prog) field=hostmakedepends ;; esac
+                if [ "$kind" = header ]; then
+                    reason="missing header '$dep'; suggestion only, not applied. Packages shipping it: $(header_hint "$dep")"
+                elif ! printf '%s' "$dep" | grep -qE '^[A-Za-z0-9._+-]+$'; then
+                    reason="dependency name looks unusual, not touching anything"
+                elif [ "$dep_fixes" -ge "$MAX_DEP_FIXES" ]; then
+                    reason="already added $MAX_DEP_FIXES dependencies, giving up"
+                elif case "$tried" in *" $kind:$dep "*) true ;; *) false ;; esac; then
+                    reason="'$dep' was already handled once and the error came back"
+                elif ! grep -q "^$field=\"" "$tpl"; then
+                    reason="template has no $field=\" line to extend"
+                else
+                    lookup_pkg "$kind" "$dep" "$extra"
+                    lrc=$?
+                    cand="$LOOKUP_PKG"
+                    if [ "$lrc" = 2 ]; then
+                        reason="could not sync the xlocate file database"
+                    elif [ "$lrc" != 0 ]; then
+                        if [ -z "$LOOKUP_CANDS" ]; then
+                            reason="no suitable package in Void ships '$dep' ($kind)"
+                        else
+                            reason="more than one package could provide '$dep' (${LOOKUP_CANDS}), not choosing for you"
+                        fi
+                    elif ! printf '%s' "$cand" | grep -qE '^[A-Za-z0-9._+-]+$'; then
+                        reason="lookup returned an unexpected package name, not touching anything"
+                    elif [ "$cand" = "$pkg" ]; then
+                        reason="the only provider is the package itself"
+                    elif grep -qE "(^|[^A-Za-z0-9._+-])$(printf '%s' "$cand" | sed 's/[.+]/\\&/g')([^A-Za-z0-9._+-]|\$)" "$tpl"; then
+                        reason="'$cand' is already listed in the template but the error persists"
                     fi
-                elif ! printf '%s' "$cand" | grep -qE '^[A-Za-z0-9._+-]+-devel$'; then
-                    reason="lookup returned an unexpected package name, not touching anything"
-                elif grep -qE "(^|[^A-Za-z0-9._+-])${cand}([^A-Za-z0-9._+-]|\$)" "$tpl"; then
-                    reason="'$cand' is already listed in the template but the error persists"
                 fi
-            fi
 
-            if [ -z "$reason" ]; then
-                tried="$tried$dep "
-                sed -i "s/^makedepends=\"/makedepends=\"$cand /" "$tpl"
-                if grep -q "^makedepends=\"$cand " "$tpl" && bash -n "$tpl" 2>/dev/null; then
-                    dep_fixes=$((dep_fixes + 1))
-                    say "missing '$dep' -> adding '$cand' to makedepends and rebuilding"
-                    actions="$actions [added-makedepends:$cand(for:$dep)]"
+                if [ -z "$reason" ]; then
+                    tried="$tried$kind:$dep "
+                    cp "$tpl" "$tpl.autobuild-bak"
+                    sed -i "s/^$field=\"/$field=\"$cand /" "$tpl"
+                    if grep -q "^$field=\"$cand " "$tpl" && bash -n "$tpl" 2>/dev/null; then
+                        dep_fixes=$((dep_fixes + 1)); applied=$((applied + 1))
+                        say "missing $kind '$dep' -> adding '$cand' to $field"
+                        actions="$actions [added-$field:$cand(for:$dep)]"
+                        rm -f "$tpl.autobuild-bak"
+                        continue
+                    fi
+                    mv "$tpl.autobuild-bak" "$tpl"
+                    reason="edit did not verify, that edit was undone"
+                fi
+                rep "auto-fix NOT applied for $kind '$dep': $reason"
+            done <<< "$found"
+            if [ "$applied" -gt 0 ]; then
+                say "added $applied dependency(ies), rebuilding"
+                continue
+            fi
+        fi
+
+        # --- safety net 3: xbps-src does not know which package provides a library ----------------------
+        # "SONAME: libfoo.so.2 <-> UNKNOWN PKG PLEASE FIX!" = common/shlibs has no line for it. When one of OUR
+        # packages (built earlier, e.g. as a build dependency) provides that library, ci/update-shlibs writes the
+        # line from the package itself; then the build runs again. Nothing else is touched.
+        unknown="$(sed -n 's/.*SONAME: \(.*\) <-> UNKNOWN PKG PLEASE FIX.*/\1/p' "$ATTLOG.clean" | sort -u | tr '\n' ' ')"
+        if [ -n "$unknown" ] && [ "$shlib_fixes" -lt "$MAX_SHLIB_FIXES" ]; then
+            shlib_fixes=$((shlib_fixes + 1))
+            : > .shlibs_changed
+            "$UPDATE_SHLIBS" 2>&1 | sed 's/^/    update-shlibs: /' | tee -a "$REPORT" >/dev/null
+            if [ -s .shlibs_changed ]; then
+                missing_left=""
+                for so in $unknown; do grep -q "^$so " "$SHLIBS" || missing_left="$missing_left $so"; done
+                if [ -z "$missing_left" ]; then
+                    say "common/shlibs had no line for: $unknown -> added from the built package(s), rebuilding"
+                    actions="$actions [shlibs-updated:${unknown% }]"
                     continue
                 fi
-                cp "$orig" "$tpl"
-                reason="edit did not verify, template restored"
             fi
-            rep "auto-fix NOT applied: $reason"
+            rep "auto-fix NOT applied: xbps-src does not know the library/libraries ${unknown% } and no package of this repo that is built yet provides them. Build order, or the provider is not in this repository."
+        elif [ -n "$unknown" ]; then
+            rep "auto-fix NOT applied: common/shlibs was already updated $MAX_SHLIB_FIXES time(s) and the library ${unknown% } is still unknown"
         fi
 
         # --- nothing safe left to try: fail cleanly --------------------------

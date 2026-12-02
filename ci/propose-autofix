@@ -1,0 +1,23 @@
+#!/bin/bash
+#
+# propose-autofix - autobuild changed templates to make them build (e.g. added a missing makedepends).
+# That change is NEVER pushed to main by the robot: it goes to a branch + pull request for you to review.
+# Only packages still listed in .autofixed (= they also passed ci/test-packages) are proposed.
+# Env: ON_MAIN=true to push + open the PR (otherwise only print what would change), RUN_ID
+[ -s .autofixed ] || { echo "propose-autofix: no template was changed"; exit 0; }
+pkgs="$(cut -d: -f1 .autofixed | tr '\n' ' ')"
+echo "::warning::autobuild changed these templates to make them build: ${pkgs% }"
+git --no-pager diff -- pkgs
+[ "$ON_MAIN" = true ] || { echo "propose-autofix: not on main, nothing pushed"; exit 0; }
+git config user.name >/dev/null || git config user.name "repo-bot"
+git config user.email >/dev/null || git config user.email "repo-bot@users.noreply.github.com"
+branch="autofix/run-${RUN_ID:-$(date +%s)}"
+git switch -q -c "$branch" || exit 0
+for p in $pkgs; do git add -- "pkgs/$p/template"; done
+git diff --cached --quiet && exit 0
+git commit -q -m "[auto-fix] build dependencies for ${pkgs% }" -m "$(cat .autofixed)"
+git push -q origin "HEAD:refs/heads/$branch" || { echo "::warning::could not push the review branch $branch"; exit 0; }
+body="$(printf 'autobuild had to change these templates to get a build through (the published packages were built WITH the change):\n\n%s\n\nReview the diff and merge, or close if it is wrong.\n' "$(cat .autofixed)")"
+gh pr create --base main --head "$branch" --title "auto-fix: build dependencies for ${pkgs% }" --body "$body" \
+  || echo "::warning::could not open the pull request. Open it by hand from branch $branch, or enable Settings > Actions > General > 'Allow GitHub Actions to create and approve pull requests'."
+exit 0

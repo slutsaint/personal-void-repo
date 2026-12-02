@@ -1,0 +1,7 @@
+# program   package    (autobuild uses this ONLY to break a tie when several packages ship the same program;
+#                       the hinted package must be one of the candidates xlocate found)
+msgfmt    gettext
+msgmerge  gettext
+xgettext  gettext
+msgcat    gettext
+msgunfmt  gettext

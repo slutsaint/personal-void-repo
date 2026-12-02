@@ -1,0 +1,19 @@
+#!/bin/bash
+#
+# commit-shlibs - commit ONLY common/shlibs after ci/update-shlibs changed it, and push it.
+# Subject "[shlibs] regenerate from built packages". A failed push is not fatal: this run still has the change
+# in its workspace and the next run regenerates it again (update-shlibs is idempotent).
+# Env: BRANCH (default $GITHUB_REF_NAME)
+: "${BRANCH:=$GITHUB_REF_NAME}"
+[ -s .shlibs_changed ] || { echo "commit-shlibs: nothing to commit"; exit 0; }
+git config user.name >/dev/null || git config user.name "repo-bot"
+git config user.email >/dev/null || git config user.email "repo-bot@users.noreply.github.com"
+git add -- common/shlibs
+git diff --cached --quiet && { echo "commit-shlibs: common/shlibs did not change"; exit 0; }
+git commit -q -m "[shlibs] regenerate from built packages" -m "$(git diff --cached -U0 -- common/shlibs | grep '^[+-][^+-]' )"
+for i in 1 2 3 4; do
+    if git pull -q --rebase --autostash origin "$BRANCH" && git push -q origin "HEAD:$BRANCH"; then echo "commit-shlibs: pushed"; exit 0; fi
+    sleep $((i * 3))
+done
+echo "::warning::could not push the [shlibs] commit; the next run regenerates it"
+exit 0

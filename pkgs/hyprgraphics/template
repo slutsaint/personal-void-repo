@@ -5,7 +5,7 @@ revision=3
 build_style=cmake
 configure_args="--no-warn-unused-cli -DCMAKE_BUILD_TYPE=Release"
 hostmakedepends="cmake pkgconf"
-makedepends="hyprutils>=0.14.2 cairo-devel pango-devel file-devel libpng-devel
+makedepends="hyprutils cairo-devel pango-devel file-devel libpng-devel
  libjpeg-turbo-devel libwebp-devel libjxl-devel librsvg-devel pixman-devel
  libdrm-devel libglvnd-devel MesaLib-devel"
 short_desc="Hyprland graphics resources and utilities"

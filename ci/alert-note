@@ -1,0 +1,25 @@
+#!/bin/bash
+#
+# alert-note - keep exactly ONE open GitHub issue per kind of problem; close it when the problem is gone.
+#
+# Usage: alert-note <label> <title> <details-file>
+#   details-file non-empty  -> open the issue (or update the open one with that label)
+#   details-file empty/missing -> close the open issue with that label, if any
+# Env: RUN_URL (link to the run), GH_TOKEN/GITHUB_REPOSITORY for gh. Exit 0 always (an alert problem never fails a run).
+# Used for: label "abi-stuck" (a package keeps going stale, rebuilding does not help),
+#           label "shadowing" (your package overrides an official one and breaks official packages).
+label="$1"; title="$2"; file="$3"
+if [ -z "$label" ] || [ -z "$title" ]; then echo "usage: alert-note <label> <title> <details-file>"; exit 0; fi
+open="$(gh issue list --label "$label" --state open --json number --jq '.[0].number // empty' 2>/dev/null)"
+if [ -s "$file" ]; then
+    body="$(printf '%s\n\n%s\n\nRun: %s\n\nThis issue closes itself when a later run no longer finds the problem.\n' "$title" "$(sed 's/^/- /' "$file")" "${RUN_URL:-(unknown)}")"
+    if [ -z "$open" ]; then
+        gh label create "$label" --color D93F0B --description "automatic alert: $label" 2>/dev/null || true
+        gh issue create --label "$label" --title "$title" --body "$body" || echo "::warning::could not create the '$label' issue"
+    else
+        gh issue edit "$open" --body "$body" || echo "::warning::could not update the '$label' issue"
+    fi
+else
+    [ -n "$open" ] && { gh issue close "$open" --comment "Resolved: the latest check no longer finds this problem. ${RUN_URL}" || echo "::warning::could not close the '$label' issue"; }
+fi
+exit 0

@@ -4,10 +4,11 @@ version=0.9.7
 revision=1
 build_style=cmake
 configure_args="--no-warn-unused-cli -DCMAKE_BUILD_TYPE=Release"
+conf_files="/etc/pam.d/hyprlock"
 hostmakedepends="cmake hyprwayland-scanner pkgconf wayland-devel wayland-protocols"
 makedepends="cairo-devel pango-devel libdrm-devel libxkbcommon-devel MesaLib-devel
  pam-devel sdbus-c++-devel wayland-devel wayland-protocols hyprwayland-scanner
- hyprlang>=0.6.8 hyprutils>=0.14.2 hyprgraphics>=0.5.1"
+ hyprlang hyprutils hyprgraphics"
 short_desc="Hyprland's GPU-accelerated screen locking utility"
 maintainer="slut saint <manthan2007matrick@gmail.com>"
 license="BSD-3-Clause"

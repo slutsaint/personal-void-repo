@@ -1,0 +1,158 @@
+#!/bin/bash
+#
+# test-packages - install what this run just built on a CLEAN Void system and check it, BEFORE signing.
+#
+# For every package listed in .built (written by autobuild):
+#   * it installs from the local repo on top of the official repos. This is the check that would have
+#     caught the libjxl 0.12 -> 0.13 breakage: xbps refuses packages with unresolvable shlibs.
+#   * the installed version is the template's version (not an older official package of the same name)
+#   * no program/library it ships has an unresolved shared library (ldd)
+#   * the sonames listed in common/shlibs for it are really provided, and not older than the file says
+#   * the checks in ci/smoke
+# A package that fails, plus every package of this run that uses it, is NOT published: its .xbps file is
+# deleted, it leaves .built/.autofixed, and it is appended to .failed and the report.
+# The other packages are unaffected.
+#
+# Env: REPO_DIR PKGS_DIR COMMON_DIR ARCH REPORT SMOKE_FILE   (xbps-install, xbps-query, ldd from PATH)
+#      ROOT_PREFIX (tests only): prepended to file paths when looking at installed files
+# Exit 0 even when packages failed (the workflow decides); non-zero only if this script itself breaks.
+
+: "${REPO_DIR:=./repo}"
+: "${PKGS_DIR:=./pkgs}"
+: "${COMMON_DIR:=./common}"
+: "${ARCH:=x86_64}"
+: "${REPORT:=build-report.txt}"
+: "${SMOKE_FILE:=${BASH_SOURCE%/*}/smoke}"
+: "${ROOT_PREFIX:=}"
+BIN="$(realpath -m "$REPO_DIR")/binpkgs"   # absolute: xbps-install -R wants a full path
+
+say()  { echo "test-packages: $*"; }
+rep()  { echo "$*" >> "$REPORT"; }
+declare -A WHY       # package -> reason it failed
+FAILED_ORDER=()
+reject() { # pkg reason
+    [ -n "${WHY[$1]}" ] && return
+    WHY[$1]="$2"; FAILED_ORDER+=("$1")
+    echo "::error::$1: $2"
+}
+
+touch .built .autofixed .failed .lint_failed
+# a package whose template failed lint must never be published, even if xbps-src built it as a dependency
+while read -r p; do
+    [ -n "$p" ] || continue
+    v="$(sed -n 's/^version=//p' "$PKGS_DIR/$p/template" | head -n1 | tr -d '"')"; r="$(sed -n 's/^revision=//p' "$PKGS_DIR/$p/template" | head -n1 | tr -d '"')"
+    rm -f "$BIN/$p-${v}_${r}.$ARCH.xbps" "$BIN/$p-${v}_${r}.$ARCH.xbps.sig2"
+done < .lint_failed
+mapfile -t PKGS < <(grep -E '^[A-Za-z0-9._+-]+$' .built | sort -u)
+if [ "${#PKGS[@]}" = 0 ]; then say "nothing was built, nothing to test"; exit 0; fi
+say "testing: ${PKGS[*]}"
+
+want_of() { # pkg -> version_revision from the template
+    local v r
+    v="$(sed -n 's/^version=//p' "$PKGS_DIR/$1/template" | head -n1 | tr -d '"')"
+    r="$(sed -n 's/^revision=//p' "$PKGS_DIR/$1/template" | head -n1 | tr -d '"')"
+    echo "${v}_${r}"
+}
+
+# 1. install -------------------------------------------------------------------------------------------------
+if ! out="$(xbps-install -Sy -R "$BIN" "${PKGS[@]}" 2>&1)"; then
+    say "installing everything together failed; trying one by one to find the guilty package"
+    echo "$out" | tail -n 15
+    for p in "${PKGS[@]}"; do
+        if ! o="$(xbps-install -y -R "$BIN" "$p" 2>&1)"; then
+            reject "$p" "does not install on a clean Void: $(echo "$o" | grep -E 'ERROR|broken|unresolv|MISSING|missing|conflict' | head -n 3 | tr '\n' ' ')"
+        fi
+    done
+fi
+
+# 2. checks on what did install -------------------------------------------------------------------------------
+for p in "${PKGS[@]}"; do
+    [ -n "${WHY[$p]}" ] && continue
+    want="$p-$(want_of "$p")"
+    got="$(xbps-query -p pkgver "$p" 2>/dev/null)"
+    echo "== $p: installed ${got:-NOTHING} (template says $want)"
+    if [ "$got" != "$want" ]; then
+        reject "$p" "installed '${got:-nothing}' but the template says $want (another repo may have won)"; continue
+    fi
+    while read -r f; do
+        [ -n "$f" ] || continue
+        [ -f "$ROOT_PREFIX$f" ] && [ ! -L "$ROOT_PREFIX$f" ] || continue
+        [ "$(head -c4 "$ROOT_PREFIX$f" 2>/dev/null | tail -c3)" = "ELF" ] || continue
+        m="$(ldd "$ROOT_PREFIX$f" 2>&1 | grep 'not found' | head -n 2 | tr '\n' ' ')"
+        [ -z "$m" ] || { reject "$p" "$f has unresolved libraries: $m"; break; }
+    done < <(xbps-query -f "$p" 2>/dev/null | awk '{print $1}' | grep -E '^/usr/(bin|sbin|lib|lib64|libexec)/')
+done
+
+# 3. common/shlibs consistency (dependents are built against that file) -------------------------------------
+if [ -f "$COMMON_DIR/shlibs" ]; then
+    for p in "${PKGS[@]}"; do
+        [ -n "${WHY[$p]}" ] && continue
+        line="$(awk -v p="$p" '{ n=$2; sub(/-[^-]+_[0-9]+$/, "", n); if (n == p) print }' "$COMMON_DIR/shlibs")"
+        [ -n "$line" ] || continue
+        while read -r so spkgver; do
+            [ -n "$so" ] || continue
+            prov="$(xbps-query -p shlib-provides "$p" 2>/dev/null | tr ' ' '\n')"
+            if ! printf '%s\n' "$prov" | grep -qxF -- "$so"; then
+                reject "$p" "common/shlibs says it provides $so but it provides: $(echo "$prov" | tr '\n' ' '). Fix the soname in common/shlibs"
+                continue 2
+            fi
+            have="$(xbps-query -p pkgver "$p" 2>/dev/null)"
+            # xbps-uhelper cmpver: exit 255 means "first is older than second" (bare versions, no names)
+            xbps-uhelper cmpver "${have##*-}" "${spkgver##*-}" >/dev/null 2>&1
+            if [ "$?" = 255 ]; then
+                reject "$p" "common/shlibs asks for $spkgver but the built package is older ($have)"
+                continue 2
+            fi
+        done <<< "$line"
+    done
+else
+    say "no common/shlibs, skipping soname consistency check"
+fi
+
+# 4. smoke checks ---------------------------------------------------------------------------------------------
+if [ -f "$SMOKE_FILE" ]; then
+    while read -r kind pkg rest; do
+        case "$kind" in ""|"#"*) continue ;; esac
+        printf '%s\n' "${PKGS[@]}" | grep -qxF -- "$pkg" || continue
+        [ -n "${WHY[$pkg]}" ] && continue
+        case "$kind" in
+            file) [ -e "$ROOT_PREFIX$rest" ] || reject "$pkg" "smoke: expected file $rest is missing" ;;
+            run)  # shellcheck disable=SC2086
+                  if ! timeout 20 $rest >/dev/null 2>&1; then
+                      echo "::warning::smoke: '$rest' did not exit 0 (not blocking; it may need a display)"
+                      rep "warning: smoke command failed (not blocking): $rest"
+                  fi ;;
+        esac
+    done < "$SMOKE_FILE"
+fi
+
+# 5. a rejected package takes everything of this run that uses it down with it -----------------------------
+deps_text() { # pkg -> its dependency lines (make/hostmake/runtime)
+    awk '/^(host|check)?(make)?depends=/ { on = 1 } on { print } on && /"[ \t]*$/ && !/=" *$/ { on = 0 }' "$PKGS_DIR/$1/template" 2>/dev/null
+}
+changed=1
+while [ "$changed" = 1 ]; do
+    changed=0
+    for p in "${PKGS[@]}"; do
+        [ -n "${WHY[$p]}" ] && continue
+        for f in "${FAILED_ORDER[@]}"; do
+            if deps_text "$p" | tr -c 'A-Za-z0-9._+-' '\n' | grep -qxF -- "$f"; then
+                reject "$p" "not published because it needs $f, which failed its test"; changed=1; break
+            fi
+        done
+    done
+done
+
+# 6. take the rejected packages out of the run -------------------------------------------------------------
+for p in "${FAILED_ORDER[@]}"; do
+    rm -f "$BIN/$p-$(want_of "$p").$ARCH.xbps" "$BIN/$p-$(want_of "$p").$ARCH.xbps.sig2" "$BIN/$p-$(want_of "$p").$ARCH.xbps.sig"
+    sed -i "/^${p//+/\\+}\$/d" .built
+    sed -i "/^${p//+/\\+}:/d" .autofixed
+    echo "$p ($ARCH)" >> .failed
+    rep "$p ($ARCH): post-build test failed: ${WHY[$p]}"
+done
+# later workflow steps look at these
+[ -s .built ] || echo "BUILT_ANY=false" >> "${GITHUB_ENV:-/dev/null}"
+[ -s .autofixed ] || echo "AUTOFIXED=false" >> "${GITHUB_ENV:-/dev/null}"
+say "passed: $(grep -vxFf <(printf '%s\n' "${FAILED_ORDER[@]}") <(printf '%s\n' "${PKGS[@]}") | tr '\n' ' ') failed: ${FAILED_ORDER[*]}"
+exit 0

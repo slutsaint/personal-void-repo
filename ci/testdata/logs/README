@@ -1,0 +1,3 @@
+Real tool output (cmake 3.28.3, meson, autoconf + pkgconf 1.8.1), captured on 2026-12-02 by configuring tiny
+projects with a deliberately missing dependency. ci/selftest-scan.sh checks that autobuild's scan_missing
+finds the right thing in each of them. When a new tool version words an error differently, capture a new log here.

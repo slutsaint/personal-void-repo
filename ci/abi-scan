@@ -1,0 +1,80 @@
+#!/bin/bash
+#
+# abi-scan - which PUBLISHED packages of this repo does the current official Void repository make unusable?
+#
+# It asks the real xbps solver (a dry-run install into an empty root, own repository first, official repositories
+# behind it), the same question your `xbps-install -Su` asks. So: no tar/zstd, no xlocate, no regexes on package files.
+# The libjxl case in one line: noctalia needs libjxl.so.0.12, Void now ships .so.0.13 -> the solver says
+# "broken, unresolvable shlib `libjxl.so.0.12'" -> this prints a "stale" line for noctalia.
+#
+# Usage: abi-scan [own repository: directory or URL]        (default $REPO_DIR/binpkgs)
+# Output, one TAB-separated line per finding on stdout (everything else goes to stderr):
+#   stale     <name>  <soname> [<soname>...]   the package needs a library nobody provides any more -> a rebuild fixes it
+#   unusable  <name>  <why>                    cannot be installed for another reason (missing dependency ...)
+#                                              -> a rebuild may not help; a human should look
+#   skipped   <why>                            the check could not run (official repositories not reachable ...)
+# Exit: 0 = the check ran (findings or not), 3 = it could not run.
+# Env: ARCH, OFFICIAL_REPOS (see lib-xbps.sh)
+
+: "${REPO_DIR:=./repo}"
+OWN="${1:-$REPO_DIR/binpkgs}"
+# shellcheck source=ci/lib-xbps.sh
+. "${BASH_SOURCE%/*}/lib-xbps.sh"
+trap xb_cleanup EXIT
+TAB=$'\t'
+
+err() { echo "abi-scan: $*" >&2; }
+
+# a local repository without index (not yet signed/indexed): make a private one from the newest file of each package
+if [ -d "$OWN" ] && [ ! -f "$OWN/$ARCH-repodata" ]; then
+    shopt -s nullglob
+    set -- "$OWN"/*."$ARCH".xbps
+    if [ "$#" -eq 0 ]; then err "no published packages, nothing to check"; exit 0; fi
+    TMPIDX="$(mktemp -d)"; trap 'xb_cleanup; rm -rf "$TMPIDX"' EXIT
+    for f in "$@"; do ln -s "$(readlink -f "$f")" "$TMPIDX/${f##*/}"; done
+    xbps-rindex -a "$TMPIDX"/*.xbps >/dev/null 2>&1 || { echo "skipped${TAB}could not index the packages"; exit 3; }
+    OWN="$TMPIDX"
+fi
+
+if ! xb_prepare; then
+    echo "skipped${TAB}could not reach the official Void repositories ($(tail -n 1 "$XB_ROOT/.sync" 2>/dev/null))"
+    exit 3
+fi
+mapfile -t NAMES < <(xb_names "$OWN")
+if [ "${#NAMES[@]}" -eq 0 ]; then err "the repository index lists no packages, nothing to check"; exit 0; fi
+declare -A ISOWN; for n in "${NAMES[@]}"; do ISOWN[$n]=1; done
+
+# print "stale" lines for the broken-shlib lines in the last simulation output
+# line format: <name>-<version>_<rev>: broken, unresolvable shlib `<soname>'
+report_shlibs() { # [only this name]
+    awk -v only="$1" '
+        / broken, unresolvable shlib / {
+            pk = $1; sub(/:$/, "", pk); n = pk; sub(/-[^-]+_[0-9]+$/, "", n)
+            so = $0; sub(/^[^`]*`/, "", so); sub(/'"'"'.*$/, "", so)
+            if (only != "" && n != only) next
+            if (!(n SUBSEP so in seen)) { seen[n SUBSEP so] = 1; list[n] = list[n] " " so; if (!(n in order)) { order[n] = ++cnt; names[cnt] = n } }
+        }
+        END { for (i = 1; i <= cnt; i++) { n = names[i]; sub(/^ /, "", list[n]); print n "\t" list[n] } }' "$XB_OUT" |
+    while IFS="$TAB" read -r n sonames; do
+        if [ -n "${ISOWN[$n]}" ]; then echo "stale${TAB}${n}${TAB}${sonames}"
+        else err "$n is not one of your packages but would be broken too ($sonames): see ci/shadow-check"; fi
+    done
+}
+
+xb_sim "$OWN" "${NAMES[@]}"; rc=$?
+case "$rc" in
+    0) err "all ${#NAMES[@]} package(s) install fine next to the official repository" ;;
+    8) report_shlibs "" ;;
+    *)
+        # something other than a library problem (or several things): look at the packages one by one
+        for n in "${NAMES[@]}"; do
+            xb_sim "$OWN" "$n"; r=$?
+            case "$r" in
+                0) ;;
+                8) report_shlibs "$n" ;;
+                19) echo "unusable${TAB}${n}${TAB}missing dependency: $(grep -h '^MISSING' "$XB_OUT" | sed 's/^MISSING: //' | paste -sd' ')" ;;
+                *) echo "unusable${TAB}${n}${TAB}xbps-install exit $r: $(grep -h 'ERROR' "$XB_OUT" | head -n 1)" ;;
+            esac
+        done ;;
+esac
+exit 0

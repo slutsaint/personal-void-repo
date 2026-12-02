@@ -1,0 +1,114 @@
+#!/bin/bash
+#
+# check-abi - find PUBLISHED packages that Void has made unusable, and queue a rebuild.
+#
+# The libjxl case: noctalia was built against libjxl.so.0.12. Void then shipped libjxl.so.0.13 and rebuilt
+# ITS packages; yours stayed behind and xbps refused the whole update. Nobody tells a third-party repo.
+#
+#   ci/abi-scan asks the real xbps solver which published packages can no longer be installed next to the
+#   official repository ("stale": a library they need is gone).
+#   For each stale package whose template is still exactly the published version -> revision=N+1
+#   (the build then finds it "not built yet" and rebuilds it against what Void ships today).
+#
+# Safety:
+#   * only touches "revision=" in a template
+#   * COOLDOWN: a package is bumped at most once per ABI_COOLDOWN_HOURS (default 20), judged from commits whose
+#     subject is "[abi-rebuild] <pkgs>" in git history, matched by EXACT package name
+#     (noctalia-greeter's bump does not delay noctalia)
+#   * CAP: at most ABI_MAX_BUMPS (default 3) bumps of one package per ABI_CAP_DAYS (default 7). A package that is
+#     STILL stale after that is not a transient problem (the rebuild does not fix it: a wrong soname in
+#     common/shlibs, a library Void removed for good ...). It is no longer bumped; it is written to
+#     .abi_stuck so the workflow opens ONE alert issue. Without the cap a false alarm would bump forever.
+#   * if the official repository cannot be reached it does nothing and says so
+#   * the new build still has to pass ci/test-packages before anything is published
+#
+# Env: REPO_DIR PKGS_DIR ARCH ABI_COOLDOWN_HOURS ABI_MAX_BUMPS ABI_CAP_DAYS REPORT  (+ OFFICIAL_REPOS for tests)
+# Output files: .abi_ran (exists only if the check really ran), .abi_bumped (one "pkg: reason" per bump), .abi_stuck (packages that keep going stale / cannot be fixed
+# by a rebuild, one "pkg: reason" per line). Lines in the report. Exit 0 always.
+
+: "${REPO_DIR:=./repo}"
+: "${PKGS_DIR:=./pkgs}"
+: "${ARCH:=x86_64}"
+: "${ABI_COOLDOWN_HOURS:=20}"
+: "${ABI_MAX_BUMPS:=3}"
+: "${ABI_CAP_DAYS:=7}"
+: "${REPORT:=build-report.txt}"
+HERE="${BASH_SOURCE%/*}"
+BIN="$REPO_DIR/binpkgs"
+: > .abi_bumped
+: > .abi_stuck
+rm -f .abi_ran
+
+say() { echo "check-abi: $*"; }
+rep() { echo "$*" >> "$REPORT"; }
+re_escape() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|/]/\\&/g'; }
+# commits (within <time spec>) whose SUBJECT "[abi-rebuild] a b c" lists exactly this package
+bump_commits() { # name since
+    [ -d .git ] || return 0
+    git log --since="$2" -E --grep="^\[abi-rebuild\] (.* )?$(re_escape "$1")( .*)?$" --format='%h %s' 2>/dev/null |
+        awk -v n="$1" '{ sub(/^[^ ]+ /, ""); m = split($0, w, " "); for (i = 2; i <= m; i++) if (w[i] == n) { c++; break } } END { print c + 0 }'
+}
+
+out="$("$HERE/abi-scan" "$BIN" 2>/dev/null)"; scan_rc=$?
+if [ "$scan_rc" -ne 0 ]; then
+    why="$(printf '%s\n' "$out" | sed -n 's/^skipped\t//p' | head -n 1)"
+    say "could not run the check (${why:-unknown reason}); doing nothing this time"
+    rep "check-abi: skipped (${why:-could not run})"
+    exit 0
+fi
+echo ran > .abi_ran     # the check really ran (the workflow only touches the alert issue then)
+[ -n "$out" ] || { say "nothing is stale"; exit 0; }
+
+TAB=$'\t'
+while IFS="$TAB" read -r kind name info; do
+    case "$kind" in
+        unusable)
+            say "$name cannot be installed: $info (a rebuild will not necessarily fix that)"
+            echo "$name: $info" >> .abi_stuck
+            rep "check-abi: $name is unusable next to the official repository: $info. Not bumped (not a library change); needs a human."
+            continue ;;
+        stale) ;;
+        *) continue ;;
+    esac
+    tpl="$PKGS_DIR/$name/template"
+    [ -f "$tpl" ] || { say "$name: stale but there is no template for it here, skipping"; continue; }
+    missing=" $info"
+
+    # the published version, from the repository file name
+    pubf=""
+    for f in "$BIN/$name"-[0-9]*."$ARCH".xbps; do
+        [ -e "$f" ] || continue
+        b="${f##*/}"; b="${b%."$ARCH".xbps}"
+        if [ -z "$pubf" ] || [ "$(printf '%s\n%s\n' "$b" "$pubf" | sort -V | tail -n 1)" = "$b" ]; then pubf="$b"; fi
+    done
+    tv="$(sed -n 's/^version=//p' "$tpl" | head -n1 | tr -d '"')"; tr_="$(sed -n 's/^revision=//p' "$tpl" | head -n1 | tr -d '"')"
+    if [ -n "$pubf" ] && [ "$pubf" != "$name-${tv}_${tr_}" ]; then
+        say "$name: needs${missing} which Void no longer ships, but the template (${tv}_${tr_}) already differs from published (${pubf#"$name"-}): it is rebuilt anyway"
+        continue
+    fi
+
+    # cap first: a package that keeps coming back is not fixed by more bumps
+    bumps="$(bump_commits "$name" "$ABI_CAP_DAYS days ago")"
+    if [ "$bumps" -ge "$ABI_MAX_BUMPS" ]; then
+        say "$name: still stale after $bumps rebuilds in $ABI_CAP_DAYS days (needs${missing}); not bumping again, raising an alert"
+        echo "$name: still needs${missing} after $bumps rebuilds in $ABI_CAP_DAYS days" >> .abi_stuck
+        rep "check-abi: $name is STILL stale after $bumps automatic rebuilds in $ABI_CAP_DAYS days (needs${missing}). Rebuilding does not fix it. Likely causes: a wrong soname in common/shlibs, or a library Void removed. A human has to look. Alert issue opened."
+        continue
+    fi
+    recent="$(bump_commits "$name" "$ABI_COOLDOWN_HOURS hours ago")"
+    if [ "$recent" -gt 0 ]; then
+        say "$name: stale (needs${missing}) but was already bumped in the last $ABI_COOLDOWN_HOURS hours, waiting (cooldown)"
+        rep "check-abi: $name still stale after a rebuild within ${ABI_COOLDOWN_HOURS}h (needs${missing}); not bumping again yet"
+        continue
+    fi
+    case "$tr_" in ''|*[!0-9]*) say "$name: revision '$tr_' is not a number, not touching"; continue ;; esac
+    sed -i "0,/^revision=.*/s//revision=$((tr_ + 1))/" "$tpl"
+    if [ "$(sed -n 's/^revision=//p' "$tpl" | head -n1 | tr -d '"')" = "$((tr_ + 1))" ]; then
+        say "$name: needs${missing}, which Void no longer ships -> revision $tr_ -> $((tr_ + 1))"
+        echo "$name: needs${missing} (revision $tr_ -> $((tr_ + 1)))" >> .abi_bumped
+        rep "check-abi: $name bumped to revision $((tr_ + 1)): the published build needs${missing}, which the official Void repo no longer ships"
+    else
+        say "$name: could not edit revision, template restored"; git checkout -- "$tpl" 2>/dev/null
+    fi
+done <<< "$out"
+exit 0

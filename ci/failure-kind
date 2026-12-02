@@ -1,0 +1,10 @@
+#!/bin/bash
+# failure-kind - decide whether a failed build run is worth retrying later. Prints one word:
+#   none     nothing failed in the packages (the run failed for another reason, or not at all)
+#   network  every failed package looked like a temporary network problem  -> retry
+#   real     at least one package really failed (build error, test failure, lint)  -> do NOT retry
+# Reads .failed and .network_failed (one "<pkg> (<arch>)" line each).
+touch .failed .network_failed
+if [ ! -s .failed ]; then echo none
+elif grep -vxFf .network_failed .failed | grep -q .; then echo real
+else echo network; fi

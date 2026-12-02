@@ -1,0 +1,7 @@
+# Extra checks for ci/test-packages, run AFTER the freshly built packages were installed on a clean Void.
+#   file <pkg> <path>        the package must contain this file     -> failing BLOCKS publishing that package
+#   run  <pkg> <command...>  the command must exit 0 (20 s limit)   -> failing only prints a warning
+file hyprlock /usr/bin/hyprlock
+file hyprlock /etc/pam.d/hyprlock
+file hyprutils /usr/include/hyprutils
+run  hyprlock hyprlock --version

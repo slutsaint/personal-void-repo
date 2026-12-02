@@ -1,4 +1,15 @@
 name: build
+# What this does, in order (details in README):
+#   1. check-abi   published packages that Void broke (the real xbps solver says so) get revision+1;
+#                  shadow-check warns when your packages break official ones; both raise ONE issue each, never a pile
+#   2. lint        each package that is going to be built; a broken template only drops that package
+#   3. build       as a non-root user, WITHOUT the signing key (autobuild fixes missing build deps, see its header)
+#   4. test        install what was built on a clean Void and check it, WITHOUT the signing key
+#   4b. shlibs     common/shlibs is regenerated from what the built packages really provide (main only)
+#   5. sign+publish   the ONLY step that sees SIGN_KEY; main branch only; only packages that passed step 4
+#                  (afterwards: if a library's soname changed, another run is started to rebuild its dependents)
+#   6. alerts      one GitHub issue while something is broken, closed again when it is fixed
+# Push to a branch named test/... to try changes: steps 1-4 run, nothing is signed or published.
 on:
   workflow_dispatch:
     inputs:
@@ -11,31 +22,61 @@ on:
         required: false
         default: "false"
   push:
-    branches: [main]
-    paths: ['pkgs/**', 'common/**', 'builder', 'sign', 'autobuild', '.github/workflows/build.yml']
+    branches: [main, 'test/**']
+    paths: ['pkgs/**', 'common/**', 'ci/**', 'builder', 'sign', 'autobuild', 'unbuilt_packages', '.github/workflows/build.yml']
+  schedule:
+    # daily catch-up: retries whatever is still unbuilt and notices Void library changes
+    - cron: '23 5 * * *'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: build
+  group: build-${{ github.ref_name }}
   cancel-in-progress: false
 
 env:
   ARCHS: x86_64
+  ARCH: x86_64
   PKGS_DIR: ./pkgs
   REPO_DIR: ./repo
   EXTRA_ARGS: -C
   SIGNED_BY: "slut saint <manthan2007matrick@gmail.com>"
   RELEASE_TAG: repo
   GH_TOKEN: ${{ github.token }}
+  ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
 
 jobs:
+  selftest:
+    # Tests this repo's own build scripts with fakes (no network, a few seconds). It does not block the
+    # build; a red X here means "a script of this repo is broken", look at it before trusting the build.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: xbps tools (the xbps-based tests use the real thing; they are skipped if this fails)
+        continue-on-error: true
+        run: |
+          sudo mkdir -p /opt/xbps
+          sudo chown "$USER" /opt/xbps
+          bash ci/install-xbps-static
+      - name: self-tests
+        run: |
+          rc=0
+          for t in ci/selftest-*.sh; do echo "::group::$t"; bash "$t" || rc=1; echo "::endgroup::"; done
+          exit $rc
+
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
+    permissions:
+      contents: write        # release upload, bump commits, review branches
+      pull-requests: write   # open the review PR for auto-fixed templates
+      issues: write          # one alert issue per kind of problem (abi-stuck, shadowing)
+      actions: write         # start a follow-up run that rebuilds dependents of a changed library
     outputs:
-      pkg_failed: ${{ steps.result.outputs.pkg_failed }}
+      kind: ${{ steps.result.outputs.kind }}
+      failed: ${{ steps.result.outputs.failed }}
     container:
       image: ghcr.io/void-linux/void-glibc-full:latest
       options: --privileged
@@ -63,7 +104,7 @@ jobs:
           [ "$ok" = 1 ] || { echo "xbps update failed 5 times, giving up"; exit 1; }
           ok=0
           for i in 1 2 3; do
-            if xbps-install -Sy git curl bash xtools util-linux jq nodejs github-cli openssl xbps; then ok=1; break; fi
+            if xbps-install -Sy git curl bash xtools util-linux jq nodejs github-cli openssl xbps zstd; then ok=1; break; fi
             sleep $((i * 20))
           done
           [ "$ok" = 1 ] || { echo "tool install failed 3 times, giving up"; exit 1; }
@@ -71,14 +112,54 @@ jobs:
           git config --global --add safe.directory '*'
 
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0     # check-abi's cooldown reads the git history
 
-      - name: prepare release and download already-built packages
+      - name: reset per-run state
+        run: |
+          : > .failed; : > .network_failed; : > .lint_failed; : > .built; : > .autofixed; : > .abi_bumped; : > .abi_stuck; : > .shlibs_changed; : > .shadow_warn
+          rm -f build-report.txt .abi_ran
+          { echo "build report"; echo "date: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            echo "run:  $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"; echo "ref:  $GITHUB_REF_NAME"; echo; } > build-report.txt
+
+      - name: download already-built packages
         run: |
           mkdir -p repo/binpkgs
-          gh release view "$RELEASE_TAG" >/dev/null 2>&1 || \
-            gh release create "$RELEASE_TAG" --title "XBPS repo" --notes "Binary package repository. Do not download by hand."
+          if [ "$ON_MAIN" = true ]; then
+            gh release view "$RELEASE_TAG" >/dev/null 2>&1 || \
+              gh release create "$RELEASE_TAG" --title "XBPS repo" --notes "Binary package repository. Do not download by hand."
+          fi
           gh release download "$RELEASE_TAG" --dir repo/binpkgs --clobber || echo "nothing published yet"
           rm -f repo/binpkgs/last-build.log
+
+      - name: check for packages Void has made unusable (asks the real xbps solver)
+        run: |
+          bash ci/check-abi
+          cat .abi_bumped
+
+      - name: warn when your packages override official ones and break them
+        continue-on-error: true
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          bash ci/shadow-check repo/binpkgs > .shadow_out || { echo "shadow check could not run this time; leaving the issue as it is"; exit 0; }
+          awk -F'\t' '$1 == "breaks" { print "your " $2 " replaces the official one; official " $3 " needs " $4 " and breaks when both are installed" }' .shadow_out > .shadow_warn
+          cat .shadow_warn
+          if [ "$ON_MAIN" = true ]; then bash ci/alert-note shadowing "Your repo overrides official packages in a way that breaks others" .shadow_warn; fi
+
+      - name: alert when a package keeps going stale (a rebuild does not fix it)
+        if: env.ON_MAIN == 'true'
+        continue-on-error: true
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # only when the check really ran (an unreachable Void mirror must not close an open issue)
+          [ -f .abi_ran ] || { echo "check-abi did not run this time; leaving the issue as it is"; exit 0; }
+          bash ci/alert-note abi-stuck "A package keeps going stale and rebuilding does not fix it" .abi_stuck
+
+      - name: commit those revision bumps (main only)
+        if: env.ON_MAIN == 'true'
+        run: bash ci/commit-abi-bumps
 
       - name: find packages that are not built yet
         run: |
@@ -88,26 +169,36 @@ jobs:
           mkdir -p .to_build
           for arch in $ARCHS; do grep "^$arch:" .list > .to_build/"$arch" || :; done
 
-      - name: lint templates
+      - name: lint templates (a broken one only drops that package)
         if: env.TO_BUILD != ''
-        run: for p in $TO_BUILD; do xlint pkgs/$p/template; done
+        run: bash ci/lint-templates
 
       - name: allow user namespaces (xbps-src sandbox needs them)
         run: |
           echo "before: $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>&1)"
           echo 0 > /proc/sys/kernel/apparmor_restrict_unprivileged_userns || echo "could not change it"
-          echo "after: $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>&1)"
           echo "max_user_namespaces: $(cat /proc/sys/user/max_user_namespaces 2>&1)"
 
       - name: build (as non-root, signing key NOT available)
         if: env.TO_BUILD != ''
         shell: bash
         run: |
+          mkdir -p repo/binpkgs
           chown -R builder:builder "$GITHUB_WORKSPACE"
           bash ./autobuild
 
-      - name: sign and index
-        if: env.BUILT_ANY == 'true' || github.event.inputs.reindex == 'true'
+      - name: test the built packages on a clean system (signing key NOT available)
+        if: env.TO_BUILD != ''
+        run: bash ci/test-packages
+
+      - name: regenerate common/shlibs from the built packages (main only)
+        if: env.ON_MAIN == 'true' && env.TO_BUILD != ''
+        run: |
+          bash ci/update-shlibs
+          if [ -s .shlibs_changed ]; then echo "SHLIBS_CHANGED=true" >> "$GITHUB_ENV"; bash ci/commit-shlibs; fi
+
+      - name: sign and index (main only)
+        if: env.ON_MAIN == 'true' && (env.BUILT_ANY == 'true' || github.event.inputs.reindex == 'true')
         env:
           SIGN_KEY_B64: ${{ secrets.SIGN_KEY }}
         run: |
@@ -115,54 +206,53 @@ jobs:
           SIGN_KEY=/tmp/key.pem ./sign
           rm -f /tmp/key.pem
 
-      - name: publish
-        if: env.BUILT_ANY == 'true' || github.event.inputs.reindex == 'true'
+      - name: publish (main only)
+        if: env.ON_MAIN == 'true' && (env.BUILT_ANY == 'true' || github.event.inputs.reindex == 'true')
         run: |
           cd repo/binpkgs
           gh release upload "$RELEASE_TAG" ./*.xbps ./*.sig2 ./*-repodata --clobber
 
-      - name: record auto-fixed templates in the repo
-        if: env.AUTOFIXED == 'true'
+      - name: "a library's soname changed - start another run so its dependents are rebuilt (main only)"
+        if: env.ON_MAIN == 'true' && env.SHLIBS_CHANGED == 'true' && env.BUILT_ANY == 'true'
         continue-on-error: true
-        run: |
-          git config user.name "repo-bot"
-          git config user.email "repo-bot@users.noreply.github.com"
-          git add pkgs
-          git commit -m "[auto-fix] add missing makedepends" -m "$(cat .autofixed)"
-          git pull --rebase origin "${GITHUB_REF_NAME}"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+        run: gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref main
+
+      - name: propose auto-fixed templates for review (branch + pull request, never main)
+        if: always()
+        continue-on-error: true
+        env:
+          RUN_ID: ${{ github.run_id }}
+        run: bash ci/propose-autofix
 
       - name: publish build report
-        if: always() && env.TO_BUILD != ''
+        if: always() && env.ON_MAIN == 'true'
         continue-on-error: true
         run: |
+          [ -s build-report.txt ] || exit 0
           cp build-report.txt last-build.log
           gh release upload "$RELEASE_TAG" last-build.log --clobber
 
-      - name: record whether a package itself failed
+      - name: classify the result
         id: result
         if: always()
         run: |
-          # pkg_failed=true means "a package really failed to build" (do NOT retry the run).
-          # Network-caused failures are left unset, so the retry job below can try again.
-          if [ -s .failed ] && [ ! -s .network_failed ]; then
-            echo "pkg_failed=true" >> "$GITHUB_OUTPUT"
-          fi
+          echo "kind=$(bash ci/failure-kind 2>/dev/null || echo none)" >> "$GITHUB_OUTPUT"
+          echo "failed=$(tr '\n' ',' < .failed 2>/dev/null | sed 's/,$//')" >> "$GITHUB_OUTPUT"
+          if [ -s build-report.txt ]; then echo "::group::build report"; cat build-report.txt; echo "::endgroup::"; fi
 
-      - name: fail the run if any package could not be built
-        if: env.TO_BUILD != ''
+      - name: fail the run if any package could not be built or did not pass its test
         run: |
           if [ -s .failed ]; then
-            echo "These packages failed (details in last-build.log on the release):"
+            echo "These packages failed (details in the report above and in last-build.log on the release):"
             cat .failed
             exit 1
           fi
 
   retry:
-    # If the run failed for infrastructure reasons (mirror down, network), try again
-    # later: at most 3 runs in total. Real package failures are NOT retried.
+    # A run that failed for infrastructure reasons (mirror down, network, tools) is tried again later: at most
+    # 3 runs in total. Real package failures (build error, failed test, lint) are NOT retried: that would only repeat them.
     needs: build
-    if: always() && needs.build.result == 'failure' && needs.build.outputs.pkg_failed != 'true'
+    if: always() && github.ref == 'refs/heads/main' && needs.build.result == 'failure' && needs.build.outputs.kind != 'real'
     runs-on: ubuntu-24.04
     permissions:
       actions: write
@@ -170,13 +260,30 @@ jobs:
     steps:
       - name: dispatch another attempt
         env:
-          GH_TOKEN: ${{ github.token }}
           ATTEMPT: ${{ github.event.inputs.attempt || '1' }}
         run: |
           if [ "$ATTEMPT" -ge 3 ]; then
-            echo "attempt $ATTEMPT was the last allowed one, giving up"
+            echo "attempt $ATTEMPT was the last allowed one, giving up (the daily schedule will try again)"
             exit 0
           fi
           echo "attempt $ATTEMPT failed for infrastructure reasons; waiting 10 minutes"
           sleep 600
           gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f attempt="$((ATTEMPT + 1))"
+
+  alert:
+    # One issue (= one email) while the build is broken for good, closed again by the next green run.
+    needs: build
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: open / update / close the alert issue
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          FAILED: ${{ needs.build.outputs.failed }}
+          FINAL: ${{ needs.build.outputs.kind == 'real' || (github.event.inputs.attempt || '1') >= 3 }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash ci/alert-issue

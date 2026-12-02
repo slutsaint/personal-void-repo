@@ -1,0 +1,14 @@
+checking for pkg-config... /usr/bin/pkg-config
+checking pkg-config is at least version 0.9.0... yes
+checking for nopeone >= 1.0 nopetwo... no
+configure: error: Package requirements (nopeone >= 1.0 nopetwo) were not met:
+
+Package 'nopeone', required by 'virtual:world', not found
+Package 'nopetwo', required by 'virtual:world', not found
+
+Consider adjusting the PKG_CONFIG_PATH environment variable if you
+installed software in a non-standard prefix.
+
+Alternatively, you may set the environment variables X_CFLAGS
+and X_LIBS to avoid the need to call pkg-config.
+See the pkg-config man page for more details.

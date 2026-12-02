@@ -1,0 +1,41 @@
+name: watch
+# HOURLY early warning, cheap on purpose: no Void container, no package downloads, no build.
+# It downloads only the repository INDEXES (yours and Void's) and asks the real xbps solver whether everything you
+# published can still be installed next to what Void ships right now (ci/watch-official, ci/abi-scan).
+# If something is stale it starts the normal "build" workflow, which bumps the revision and rebuilds
+# (at most one start per 3 hours). It also keeps the "shadowing" issue up to date.
+# A run of this workflow that finds nothing takes about a minute and changes nothing.
+on:
+  schedule:
+    - cron: '41 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write     # start the build workflow
+      issues: write      # the "shadowing" issue
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: xbps tools (static build published by Void)
+        run: |
+          sudo mkdir -p /opt/xbps
+          sudo chown "$USER" /opt/xbps
+          bash ci/install-xbps-static
+      - name: compare the published repository with the official one
+        run: |
+          export PATH="/opt/xbps/bin:$PATH"
+          bash ci/watch-official

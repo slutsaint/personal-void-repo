@@ -1,0 +1,25 @@
+#!/bin/bash
+#
+# alert-issue - keep exactly ONE open issue (= one email) while the build is broken, close it when fixed.
+# Env: BUILD_RESULT (success|failure|cancelled|skipped)  FINAL (true = no more automatic retries)
+#      FAILED (failed packages, one line)  RUN_URL  [GH_TOKEN, GITHUB_REPOSITORY for gh]
+# Label: build-failing.   Exit 0 always (an alert problem must not fail the run).
+LABEL=build-failing
+case "$BUILD_RESULT" in
+    success)
+        open="$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number // empty' 2>/dev/null)"
+        [ -n "$open" ] && gh issue close "$open" --comment "Recovered: the latest build run was green. $RUN_URL"
+        exit 0 ;;
+    failure) ;;
+    *) exit 0 ;;                       # cancelled / skipped: say nothing
+esac
+[ "$FINAL" = true ] || { echo "alert-issue: failure may still be retried automatically, not alerting yet"; exit 0; }
+body="$(printf 'The build failed and will not be retried automatically.\n\nFailed packages: %s\n\nRun: %s\n\nThe report with the real error is in last-build.log on the "repo" release and in the run log.\nThis issue closes itself when a build run is green again.\n' "${FAILED:-(none listed: infrastructure problem, see the run)}" "$RUN_URL")"
+open="$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number // empty' 2>/dev/null)"
+if [ -z "$open" ]; then
+    gh label create "$LABEL" --color B60205 --description "the package build is failing" 2>/dev/null || true
+    gh issue create --label "$LABEL" --title "build: packages are failing" --body "$body" || echo "::warning::could not create the alert issue"
+else
+    gh issue edit "$open" --body "$body" || echo "::warning::could not update the alert issue"
+fi
+exit 0

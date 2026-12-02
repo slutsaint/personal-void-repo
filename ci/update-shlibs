@@ -1,0 +1,89 @@
+#!/bin/bash
+#
+# update-shlibs - keep common/shlibs in step with what the packages of this repo REALLY provide.
+#
+# common/shlibs tells xbps-src "libhyprutils.so.13 is provided by hyprutils>=0.14.4_1". Without a line, a package
+# that links the library cannot be built ("SONAME: ... <-> UNKNOWN PKG PLEASE FIX!"); with a stale line, dependents
+# are tied to the old library. It used to be edited by hand. This reads the built packages instead:
+#
+#   for the newest built/published package of every name that has a template here:
+#     ADD    "<soname> <pkgver>"  for each library it provides that has no line yet
+#     PRUNE  the line of a soname of the same library that the package no longer provides
+#            (hyprutils moves from libhyprutils.so.13 to .so.14: the .13 line goes). Only when the package of
+#            THAT name provably provides a different soname of the same library.
+#   NEVER touched: a line for a soname that is mapped to another package than the one that provides it (reported),
+#   a line whose package is not built yet, comments, other libraries.
+#
+# Usage: update-shlibs            update common/shlibs in place
+#        update-shlibs --dry-run  only print what it would do
+# Env: REPO_DIR (binpkgs inside), PKGS_DIR, SHLIBS (default ./common/shlibs), ARCH
+# Output: lines "added ..." / "pruned ..." / "conflict ..." on stdout; .shlibs_changed (non-empty = something
+# changed; the workflow then makes sure dependents get rebuilt). Exit 0, 3 on trouble.
+
+: "${REPO_DIR:=./repo}"
+: "${PKGS_DIR:=./pkgs}"
+: "${SHLIBS:=./common/shlibs}"
+: "${ARCH:=x86_64}"
+DRY=0; [ "$1" = "--dry-run" ] && DRY=1
+BIN="$REPO_DIR/binpkgs"
+# shellcheck source=ci/lib-xbps.sh
+. "${BASH_SOURCE%/*}/lib-xbps.sh"
+trap 'xb_cleanup; rm -rf "$IDX"' EXIT
+: > .shlibs_changed
+[ -f "$SHLIBS" ] || { echo "update-shlibs: $SHLIBS does not exist"; exit 3; }
+
+# private index of the newest file of each package (works before the repository is signed/indexed)
+IDX="$(mktemp -d)"
+shopt -s nullglob
+declare -A NEWEST
+for f in "$BIN"/*."$ARCH".xbps; do
+    b="${f##*/}"; b="${b%."$ARCH".xbps}"; n="$(printf '%s' "$b" | sed -E 's/-[^-]+_[0-9]+$//')"
+    if [ -z "${NEWEST[$n]}" ] || [ "$(printf '%s\n%s\n' "$b" "${NEWEST[$n]}" | sort -V | tail -n 1)" = "$b" ]; then NEWEST[$n]="$b"; fi
+done
+[ "${#NEWEST[@]}" -gt 0 ] || { echo "update-shlibs: no packages in $BIN, nothing to do"; exit 0; }
+for n in "${!NEWEST[@]}"; do ln -s "$(readlink -f "$BIN/${NEWEST[$n]}.$ARCH.xbps")" "$IDX/${NEWEST[$n]}.$ARCH.xbps"; done
+xbps-rindex -a "$IDX"/*.xbps >/dev/null 2>&1 || { echo "update-shlibs: could not index the packages"; exit 3; }
+xb_prepare_offline
+
+new="$(mktemp)"; cp "$SHLIBS" "$new"
+changed=0
+declare -A PROVIDED   # soname -> pkgname
+for n in $(printf '%s\n' "${!NEWEST[@]}" | sort); do
+    [ -f "$PKGS_DIR/$n/template" ] || continue          # only packages that are built from a template of this repo
+    pkgver="${NEWEST[$n]}"
+    while read -r so; do
+        [ -n "$so" ] || continue
+        PROVIDED[$so]="$n"
+        cur="$(awk -v s="$so" '$1 == s { print $2; exit }' "$new")"
+        if [ -z "$cur" ]; then
+            echo "$so $pkgver" >> "$new"; changed=1
+            echo "added   $so $pkgver"
+        else
+            curname="$(printf '%s' "$cur" | sed -E 's/-[^-]+_[0-9]+$//')"
+            [ "$curname" = "$n" ] || echo "conflict $so is mapped to $cur but $pkgver provides it; left alone"
+        fi
+    done < <(xb_provides "$IDX" "$n")
+done
+# prune: line "<so> <name>-<ver>" where <name> is ours, <so> is not provided by it, but another soname of the same library is
+while read -r so cur rest; do
+    case "$so" in ''|'#'*) continue ;; esac
+    [ -z "${PROVIDED[$so]}" ] || continue
+    name="$(printf '%s' "$cur" | sed -E 's/-[^-]+_[0-9]+$//')"
+    if [ -z "${NEWEST[$name]}" ] || [ ! -f "$PKGS_DIR/$name/template" ]; then continue; fi
+    lib="${so%%.so*}"
+    for p in "${!PROVIDED[@]}"; do
+        if [ "${PROVIDED[$p]}" = "$name" ] && [ "${p%%.so*}" = "$lib" ]; then
+            awk -v s="$so" -v c="$cur" '!($1 == s && $2 == c)' "$new" > "$new.2" && mv "$new.2" "$new"; changed=1
+            echo "pruned  $so $cur (the package now provides $p)"; break
+        fi
+    done
+done < "$SHLIBS"
+
+if [ "$changed" = 1 ]; then
+    if [ "$DRY" = 1 ]; then echo "update-shlibs: (dry run) would change $SHLIBS"
+    else cp "$new" "$SHLIBS"; echo "changed" > .shlibs_changed; echo "update-shlibs: $SHLIBS updated"; fi
+else
+    echo "update-shlibs: $SHLIBS is already correct"
+fi
+rm -f "$new" "$new.2"
+exit 0

@@ -1,0 +1,32 @@
+#!/bin/bash
+#
+# lint-templates - xlint every template named in $TO_BUILD, one by one.
+# A template that fails lint is only dropped itself (the others still build):
+#   * appended to .failed (as "<pkg> (lint)") and to .lint_failed, shown in the report
+#   * removed from .to_build/* and from TO_BUILD (re-exported through $GITHUB_ENV)
+# A lint failure is NOT a network problem, so it is never retried (see ci/failure-kind).
+# Env: TO_BUILD PKGS_DIR REPORT   (xlint from PATH; XLINT overrides)
+: "${PKGS_DIR:=./pkgs}"
+: "${REPORT:=build-report.txt}"
+: "${XLINT:=xlint}"
+touch .failed .lint_failed
+keep=""
+for p in $TO_BUILD; do
+    if out="$("$XLINT" "$PKGS_DIR/$p/template" 2>&1)"; then
+        keep="$keep $p"
+    else
+        echo "$out"
+        echo "::error::$p: template lint failed (not built): $(echo "$out" | head -n 3 | tr '\n' ' ')"
+        echo "$p (lint)" >> .failed
+        echo "$p" >> .lint_failed
+        { echo "=== $p ==="; echo "result: NOT BUILT, template lint failed"; echo "$out"; echo; } >> "$REPORT"
+        for f in .to_build/*; do
+            [ -f "$f" ] || continue
+            awk -F: -v p="$p" '$2 != p' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+        done
+    fi
+done
+keep="${keep# }"
+echo "lint-templates: building: ${keep:-nothing}"
+echo "TO_BUILD=$keep" >> "${GITHUB_ENV:-/dev/null}"
+exit 0

@@ -5,14 +5,10 @@ revision=3
 build_style=cmake
 configure_args="--no-warn-unused-cli -DCMAKE_BUILD_TYPE=Release"
 hostmakedepends="cmake pkgconf"
-makedepends="hyprutils>=0.14.2"
+makedepends="hyprutils"
 short_desc="Official implementation library for the hypr config language"
 maintainer="slut saint <manthan2007matrick@gmail.com>"
 license="LGPL-3.0-only"
 homepage="https://github.com/hyprwm/hyprlang"
 distfiles="https://github.com/hyprwm/hyprlang/archive/refs/tags/v${version}.tar.gz"
 checksum=d10a0778b646e04d83e8b90cc0f764fb96958c01a15c3c0678d95a40fc647ed5
-
-post_install() {
-	vlicense LICENSE
-}

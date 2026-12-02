@@ -25,16 +25,10 @@ TAB=$'\t'
 
 err() { echo "abi-scan: $*" >&2; }
 
-# a local repository without index (not yet signed/indexed): make a private one from the newest file of each package
-if [ -d "$OWN" ] && [ ! -f "$OWN/$ARCH-repodata" ]; then
-    shopt -s nullglob
-    set -- "$OWN"/*."$ARCH".xbps
-    if [ "$#" -eq 0 ]; then err "no published packages, nothing to check"; exit 0; fi
-    TMPIDX="$(mktemp -d)"; trap 'xb_cleanup; rm -rf "$TMPIDX"' EXIT
-    for f in "$@"; do ln -s "$(readlink -f "$f")" "$TMPIDX/${f##*/}"; done
-    xbps-rindex -a "$TMPIDX"/*.xbps >/dev/null 2>&1 || { echo "skipped${TAB}could not index the packages"; exit 3; }
-    OWN="$TMPIDX"
-fi
+trap 'xb_cleanup; [ -n "$XB_TMP" ] && rm -rf "$XB_TMP"' EXIT
+xb_index_dir; rc=$?
+if [ "$rc" = 2 ]; then err "no published packages, nothing to check"; exit 0; fi
+if [ "$rc" != 0 ]; then echo "skipped${TAB}could not read the repository $OWN"; exit 3; fi
 
 if ! xb_prepare; then
     echo "skipped${TAB}could not reach the official Void repositories ($(tail -n 1 "$XB_ROOT/.sync" 2>/dev/null))"

@@ -299,6 +299,40 @@ setupg 40; runwatch "$T/own1" DRY_RUN=1
 eq "no workflow run" 0 "$(gh_calls 'workflow run')"
 eq "no issue" 0 "$(gh_calls 'issue create')"
 
+# ---------- the repository read over HTTP (what the hourly watcher really does) and an un-indexed folder ----------------
+if command -v python3 >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
+    PORT=$((20000 + RANDOM % 20000))
+    ( cd "$T/own1" && exec python3 -m http.server "$PORT" --bind 127.0.0.1 >/dev/null 2>&1 ) & SRV=$!
+    trap 'kill $SRV 2>/dev/null; rm -rf "$T"' EXIT
+    for _ in 1 2 3 4 5 6 7 8 9 10; do curl -fsS "http://127.0.0.1:$PORT/x86_64-repodata" -o /dev/null 2>/dev/null && break; sleep 0.5; done
+
+    echo "41. abi-scan over http: only the index is downloaded, the libjxl case is still found"
+    out="$(bash ci/abi-scan "http://127.0.0.1:$PORT" 2>/dev/null | tab)"
+    check "noctalia reported" grep -qx 'stale@noctalia@libjxl.so.0.12' <<< "$out"
+
+    echo "42. watch-official on a remote URL starts the build (it used to say 'nothing stale' without reading anything)"
+    setupg 42; echo 0 > "$C/recent"; runwatch "http://127.0.0.1:$PORT"
+    eq "workflow started" 1 "$(gh_calls 'workflow run build.yml')"
+
+    echo "43. a repository URL that cannot be reached -> warning, exit 0, nothing started"
+    setupg 43; echo 0 > "$C/recent"; runwatch "http://127.0.0.1:9"; rc=$?
+    eq "exit 0" 0 "$rc"
+    eq "not started" 0 "$(gh_calls 'workflow run')"
+    check "warning printed" grep -q '::warning::' "$C/out.txt"
+    kill "$SRV" 2>/dev/null
+else
+    echo "SKIPPED: python3/curl missing, the http tests (41-43) did not run"
+fi
+
+echo "44. shadow-check on a folder WITHOUT an index (what the build job passes) still finds the hyprpicker break"
+OWN="$T/own44"; mkpkg "$OWN" hyprutils-0.14.4_1 "libhyprutils.so.13" "libc.so.6" "$G"      # deliberately not indexed
+out="$(bash ci/shadow-check "$OWN" 2>/dev/null | tab)"
+check "breaks line for hyprpicker" grep -qx 'breaks@hyprutils@hyprpicker@libhyprutils.so.10' <<< "$out"
+
+echo "45. no official repository configured on the machine -> falls back to OFFICIAL_DEFAULT"
+out="$(env -u OFFICIAL_REPOS OFFICIAL_DEFAULT="$OFF" bash ci/abi-scan "$T/own1" 2>/dev/null | tab)"
+check "still works" grep -qx 'stale@noctalia@libjxl.so.0.12' <<< "$out"
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" = 0 ]

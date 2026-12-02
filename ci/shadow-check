@@ -22,10 +22,13 @@
 OWN="${1:-$REPO_DIR/binpkgs}"
 # shellcheck source=ci/lib-xbps.sh
 . "${BASH_SOURCE%/*}/lib-xbps.sh"
-trap xb_cleanup EXIT
+trap 'xb_cleanup; [ -n "$XB_TMP" ] && rm -rf "$XB_TMP"' EXIT
 TAB=$'\t'
 err() { echo "shadow-check: $*" >&2; }
 
+xb_index_dir; rc=$?
+if [ "$rc" = 2 ]; then err "no packages in $OWN, nothing to check"; exit 0; fi
+[ "$rc" = 0 ] || { err "could not read the repository $OWN"; exit 3; }
 xb_prepare || { err "could not reach the official Void repositories"; exit 3; }
 mapfile -t NAMES < <(xb_names "$OWN")
 

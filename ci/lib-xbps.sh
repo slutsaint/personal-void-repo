@@ -29,6 +29,10 @@ xb_prepare() {
     else
         # same precedence xbps itself uses: /etc/xbps.d overrides /usr/share/xbps.d by file name
         for f in /usr/share/xbps.d/*.conf /etc/xbps.d/*.conf; do [ -f "$f" ] && cp "$f" "$XB_ROOT/etc/xbps.d/${f##*/}"; done
+        # a machine that is not Void (the hourly watcher runs on Ubuntu) has no repository config: use the official one
+        if ! grep -qsE '^[[:space:]]*repository=' "$XB_ROOT"/etc/xbps.d/*.conf; then
+            echo "repository=${OFFICIAL_DEFAULT:-https://repo-default.voidlinux.org/current}" > "$XB_ROOT/etc/xbps.d/00-official-default.conf"
+        fi
     fi
     [ -d /var/db/xbps/keys ] && cp -r /var/db/xbps/keys "$XB_ROOT/var/db/xbps/"
     for i in $(seq 1 "$XB_SYNC_TRIES"); do
@@ -73,4 +77,44 @@ xb_own_pkgver() { xbps-query -r "$XB_ROOT" -C "$XB_ROOT/etc/xbps.d" -i -R --repo
 xb_prepare_offline() {
     XB_ROOT="$(mktemp -d)"; XB_OUT="$XB_ROOT/.out"
     mkdir -p "$XB_ROOT/var/db/xbps" "$XB_ROOT/etc/xbps.d"
+}
+
+# xb_fetch_index <repository URL>   download ONLY the repository index (<arch>-repodata, a few KB) into a new temp
+# directory and print that directory. A directory holding just the index is enough for every query and dry-run
+# install this library does (nothing is ever unpacked or installed). Without this, xbps-query on a remote URL
+# lists nothing in a fresh root, which made the watcher report "all fine" for a repository it had not read.
+xb_fetch_index() {
+    local d
+    d="$(mktemp -d)" || return 1
+    if curl -fsSL --retry 3 --retry-delay 5 -m 120 -o "$d/$ARCH-repodata" "${1%/}/$ARCH-repodata" && [ -s "$d/$ARCH-repodata" ]; then
+        echo "$d"
+    else
+        rm -rf "$d"; return 1
+    fi
+}
+
+# xb_index_dir   make $OWN (a directory with or without index, or an http(s) URL) readable by xbps queries:
+#   URL                 -> only its index is downloaded
+#   directory + index   -> used as it is
+#   directory, no index -> a private index of the NEWEST file of each package (the build job has not signed yet)
+# Sets OWN (and XB_TMP, a temp directory the caller removes). Returns 0 ok, 1 unreadable, 2 no packages at all.
+XB_TMP=""
+xb_index_dir() {
+    local f b n
+    case "$OWN" in
+        http://*|https://*) XB_TMP="$(xb_fetch_index "$OWN")" || return 1; OWN="$XB_TMP"; return 0 ;;
+    esac
+    [ -d "$OWN" ] || return 1
+    [ -f "$OWN/$ARCH-repodata" ] && return 0
+    declare -A NEW=()
+    for f in "$OWN"/*."$ARCH".xbps; do
+        [ -e "$f" ] || continue
+        b="${f##*/}"; b="${b%."$ARCH".xbps}"; n="$(printf '%s' "$b" | sed -E 's/-[^-]+_[0-9]+$//')"
+        if [ -z "${NEW[$n]}" ] || [ "$(printf '%s\n%s\n' "$b" "${NEW[$n]}" | sort -V | tail -n 1)" = "$b" ]; then NEW[$n]="$b"; fi
+    done
+    [ "${#NEW[@]}" -gt 0 ] || return 2
+    XB_TMP="$(mktemp -d)" || return 1
+    for n in "${!NEW[@]}"; do ln -s "$(readlink -f "$OWN/${NEW[$n]}.$ARCH.xbps")" "$XB_TMP/${NEW[$n]}.$ARCH.xbps"; done
+    xbps-rindex -a "$XB_TMP"/*.xbps >/dev/null 2>&1 || return 1
+    OWN="$XB_TMP"
 }

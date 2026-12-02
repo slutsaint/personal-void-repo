@@ -1,10 +1,13 @@
 name: watch
-# HOURLY early warning, cheap on purpose: no Void container, no package downloads, no build.
+# HOURLY early warning, cheap on purpose: no compile, no package downloads.
 # It downloads only the repository INDEXES (yours and Void's) and asks the real xbps solver whether everything you
-# published can still be installed next to what Void ships right now (ci/watch-official, ci/abi-scan).
+# published can still be installed next to what Void ships right now (ci/watch-official -> ci/abi-scan).
 # If something is stale it starts the normal "build" workflow, which bumps the revision and rebuilds
-# (at most one start per 3 hours). It also keeps the "shadowing" issue up to date.
-# A run of this workflow that finds nothing takes about a minute and changes nothing.
+# (at most one start per 3 hours, never while a build runs). It also keeps the "shadowing" issue up to date.
+#
+# It runs in the SAME Void container image as the build job (where check-abi is proven to work), so Void's own
+# repository configuration and keys are there and no static xbps has to be downloaded.
+# It never turns the run red because a mirror is down: a failed tool install only skips this hour.
 on:
   schedule:
     - cron: '41 * * * *'
@@ -21,21 +24,32 @@ jobs:
   watch:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    container:
+      image: ghcr.io/void-linux/void-glibc-full:latest
     permissions:
       contents: read
       actions: write     # start the build workflow
-      issues: write      # the "shadowing" issue
+      issues: write      # the "shadowing" and "abi-stuck" issues
     env:
       GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
+      - name: install tools (a failure here only skips this hour)
+        id: tools
+        run: |
+          ok=0
+          for i in 1 2 3; do
+            if { xbps-install -Syu || xbps-install -Syu; } && xbps-install -Sy git curl bash nodejs github-cli; then ok=1; break; fi
+            echo "::warning::tool install failed (attempt $i of 3)"
+            sleep $((i * 20))
+          done
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+          [ "$ok" = 1 ] || echo "::warning::could not install the tools; skipping this hour, the next run tries again"
+          git config --global --add safe.directory '*' || true
       - uses: actions/checkout@v4
-      - name: xbps tools (static build published by Void)
-        run: |
-          sudo mkdir -p /opt/xbps
-          sudo chown "$USER" /opt/xbps
-          bash ci/install-xbps-static
+        if: steps.tools.outputs.ok == '1'
       - name: compare the published repository with the official one
-        run: |
-          export PATH="/opt/xbps/bin:$PATH"
-          bash ci/watch-official
+        if: steps.tools.outputs.ok == '1'
+        shell: bash
+        run: bash ci/watch-official

@@ -131,6 +131,10 @@ check_github_tagged_updates() { # repo pkg pattern
 check_github_tagged_updates noctalia-dev/noctalia          noctalia          '^v([0-9]+\.[0-9]+\.[0-9]+)$'
 check_github_tagged_updates noctalia-dev/noctalia-greeter  noctalia-greeter  '^v([0-9]+\.[0-9]+\.[0-9]+)$'
 check_github_tagged_updates pankaspe/nordend-fm            nordend           '^v([0-9]+\.[0-9]+\.[0-9]+)$'
+check_github_tagged_updates hyprwm/hyprgraphics         hyprgraphics      '^v(0\.5\.[0-9]+)$'
+check_github_tagged_updates hyprwm/hyprutils          hyprutils         '^v(0\.14\.[0-9]+)$'
+check_github_tagged_updates hyprwm/hyprlang           hyprlang          '^v(0\.6\.[0-9]+)$'
+check_github_tagged_updates hyprwm/hyprlock           hyprlock          '^v(0\.9\.[0-9]+)$'
 # ---------------------------------------------------------------------------------------------
 
 {

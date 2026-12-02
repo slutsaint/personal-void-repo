@@ -14,5 +14,9 @@ sudo xbps-install -S
 | noctalia | noctalia-dev/noctalia |
 | noctalia-greeter | noctalia-dev/noctalia-greeter |
 | nordend | pankaspe/nordend-fm |
+| hyprgraphics | hyprwm/hyprgraphics (pinned 0.5.x) |
+| hyprutils | hyprwm/hyprutils (pinned 0.14.x) |
+| hyprlang | hyprwm/hyprlang (pinned 0.6.x) |
+| hyprlock | hyprwm/hyprlock (pinned 0.9.x) |
 
 New upstream releases are built automatically and are UNTESTED.

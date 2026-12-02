@@ -3,7 +3,7 @@
 # void-packages checkout as srcpkgs/nordend, then: ./xbps-src pkg nordend
 pkgname=nordend
 version=0.13.6
-revision=1
+revision=2
 archs="x86_64"
 build_style=cmake
 # NORDEND_WERROR: a newer compiler's new warning must not break the package

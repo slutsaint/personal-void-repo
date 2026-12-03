@@ -19,9 +19,25 @@ XB_ROOT=""
 
 xb_cleanup() { [ -n "$XB_ROOT" ] && rm -rf "$XB_ROOT"; XB_ROOT=""; }
 
-# xb_prepare - empty root with the official repository config + keys, repository data synced. Returns 0 on success.
+# xb_default_repo   the official repository URL for $ARCH, used when the machine has no xbps configuration at all
+# (GitHub's Ubuntu runner with Void's static xbps: there is no /usr/share/xbps.d there). Override: XB_DEFAULT_REPO.
+xb_default_repo() {
+    if [ -n "$XB_DEFAULT_REPO" ]; then echo "$XB_DEFAULT_REPO"; return; fi
+    case "$ARCH" in
+        x86_64) echo "https://repo-default.voidlinux.org/current" ;;
+        *)      echo "https://repo-default.voidlinux.org/current/$ARCH" ;;
+    esac
+}
+
+# xb_prepare [own repository URL]   empty root with the official repository configuration + keys, repository data
+# synced. Returns 0 on success.
+#  - A REMOTE own repository (http/https) is synced into the root too: xbps-query can only read a remote index that
+#    was synced before, which is why the watcher (it uses a URL) used to see "0 packages" (and a signed repo asks to
+#    import its key; see xb_sync). A local directory needs none of this.
+#  - No xbps configuration on the machine (/usr/share/xbps.d and /etc/xbps.d missing or without a repository)
+#    -> the default official repository is used. Without this the watcher did nothing on Ubuntu.
 xb_prepare() {
-    local i=0 r f
+    local own="$1" i=0 r f n=0
     XB_ROOT="$(mktemp -d)"; XB_OUT="$XB_ROOT/.out"
     mkdir -p "$XB_ROOT/var/db/xbps" "$XB_ROOT/etc/xbps.d"
     if [ -n "$OFFICIAL_REPOS" ]; then
@@ -29,17 +45,30 @@ xb_prepare() {
     else
         # same precedence xbps itself uses: /etc/xbps.d overrides /usr/share/xbps.d by file name
         for f in /usr/share/xbps.d/*.conf /etc/xbps.d/*.conf; do [ -f "$f" ] && cp "$f" "$XB_ROOT/etc/xbps.d/${f##*/}"; done
-        # a machine that is not Void (the hourly watcher runs on Ubuntu) has no repository config: use the official one
-        if ! grep -qsE '^[[:space:]]*repository=' "$XB_ROOT"/etc/xbps.d/*.conf; then
-            echo "repository=${OFFICIAL_DEFAULT:-https://repo-default.voidlinux.org/current}" > "$XB_ROOT/etc/xbps.d/00-official-default.conf"
+        # a repository line may be commented out or absent: count real ones
+        n="$(cat "$XB_ROOT"/etc/xbps.d/*.conf 2>/dev/null | grep -c '^[[:space:]]*repository=')"
+        if [ "${n:-0}" -eq 0 ]; then
+            echo "repository=$(xb_default_repo)" > "$XB_ROOT/etc/xbps.d/00-default-official.conf"
         fi
     fi
     [ -d /var/db/xbps/keys ] && cp -r /var/db/xbps/keys "$XB_ROOT/var/db/xbps/"
+    case "$own" in http://*|https://*) ;; *) own="" ;; esac
     for i in $(seq 1 "$XB_SYNC_TRIES"); do
-        xbps-install -S -y -r "$XB_ROOT" -C "$XB_ROOT/etc/xbps.d" >"$XB_ROOT/.sync" 2>&1 && return 0
+        xb_sync "$own" && return 0
         [ "$i" -lt "$XB_SYNC_TRIES" ] && sleep $((i * 5))
     done
     return 1
+}
+
+# xb_sync [own url]   xbps-install -S into XB_ROOT. The `yes |` matters: a repository signed by a key this root has
+# never seen makes xbps ask "Do you want to import this public key?", and with nothing on stdin it fails EVEN WITH -y
+# (verified with xbps 0.60.7: "Failed to import pubkey ... Resource temporarily unavailable"). Answering "y" here
+# is the same trust-on-first-use you give when you accept the key on your own machine; nothing is installed.
+xb_sync() {
+    local own="$1"
+    # shellcheck disable=SC2086
+    yes 2>/dev/null | xbps-install -S -y -r "$XB_ROOT" -C "$XB_ROOT/etc/xbps.d" ${own:+-R "$own"} >"$XB_ROOT/.sync" 2>&1
+    [ "${PIPESTATUS[1]}" = 0 ]
 }
 
 # xb_sim <own repository (dir or URL)> <package>...   dry-run install, own repository FIRST. Output -> $XB_OUT.

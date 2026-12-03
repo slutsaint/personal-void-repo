@@ -8,7 +8,13 @@
 # at most once per WATCH_MIN_GAP_HOURS (default 3) so a package that cannot be fixed does not start a build every hour.
 # It also runs ci/shadow-check and opens/closes the "shadowing" issue.
 #
+# A stale package is only worth a build when a rebuild can help: if it was already rebuilt within ABI_COOLDOWN_HOURS
+# (the fix is on its way) or ABI_MAX_BUMPS times within ABI_CAP_DAYS (check-abi gave up, an alert issue says so) the
+# watcher leaves it alone. Without that a package that cannot be fixed would start a full build every 3 hours.
+# This needs the git history (the workflow checks out with fetch-depth: 0).
+#
 # Env: OWN_REPO_URL (default https://github.com/$GITHUB_REPOSITORY/releases/download/repo)
+#      ABI_COOLDOWN_HOURS ABI_MAX_BUMPS ABI_CAP_DAYS (same defaults as check-abi),
 #      WATCH_MIN_GAP_HOURS, WORKFLOW (default build.yml), DRY_RUN=1 (only print), RUN_URL, OFFICIAL_REPOS (tests)
 # Exit: always 0. A check that could not run prints a warning and the run stays green (a Void mirror hiccup is not
 # your problem); the next hourly run tries again.
@@ -16,7 +22,10 @@
 : "${OWN_REPO_URL:=https://github.com/${GITHUB_REPOSITORY}/releases/download/repo}"
 : "${WATCH_MIN_GAP_HOURS:=3}"
 : "${WORKFLOW:=build.yml}"
+: "${ABI_COOLDOWN_HOURS:=20}" "${ABI_MAX_BUMPS:=3}" "${ABI_CAP_DAYS:=7}"
 HERE="${BASH_SOURCE%/*}"
+# shellcheck source=ci/lib-bumps.sh
+. "$HERE/lib-bumps.sh"
 out="$("$HERE/abi-scan" "$OWN_REPO_URL")"; rc=$?
 if [ "$rc" -ne 0 ]; then
     echo "::warning::watch-official: could not run the check ($(printf '%s' "$out" | sed -n 's/^skipped\t//p' | head -n 1)); will try again next hour"
@@ -34,6 +43,17 @@ if [ "${DRY_RUN:-0}" = 1 ]; then cat "$sh_file"; else "$HERE/alert-note" shadowi
 rm -f "$sh_file"
 
 [ -n "$stale" ] || exit 0
+[ -d .git ] || echo "::warning::watch-official: no git history here, cannot tell which stale packages were already rebuilt (use fetch-depth: 0)"
+actionable=""
+for n in $stale; do
+    case "$(abi_state "$n")" in
+        open) actionable="$actionable$n " ;;
+        cooldown) echo "watch-official: $n is stale but was rebuilt within the last ${ABI_COOLDOWN_HOURS}h; waiting" ;;
+        stuck) echo "watch-official: $n is stale and ${ABI_MAX_BUMPS} rebuilds in ${ABI_CAP_DAYS} days did not fix it; not starting another build (see the abi-stuck issue)" ;;
+    esac
+done
+stale="${actionable% }"
+[ -n "$stale" ] || { echo "watch-official: nothing to rebuild right now"; exit 0; }
 echo "watch-official: stale packages found, a rebuild is needed: $stale"
 if [ "${DRY_RUN:-0}" = 1 ]; then echo "watch-official: (dry run) would start $WORKFLOW"; exit 0; fi
 

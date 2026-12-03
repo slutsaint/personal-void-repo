@@ -2,12 +2,13 @@
 # Self-test for the library-change machinery, against the REAL xbps tools and REAL .xbps packages built here:
 #   ci/abi-scan  ci/check-abi  ci/shadow-check  ci/update-shlibs  ci/watch-official  ci/alert-note
 # Needs xbps-create/xbps-rindex/xbps-install/xbps-query on PATH (ci/install-xbps-static gets them); without them every
-# test is SKIPPED and the script exits 0 (it prints that loudly: a skipped test proves nothing).
+# test is SKIPPED and the script exits 0 (it prints that loudly: a skipped test proves nothing) - unless REQUIRE_XBPS=1
+# (set by CI), then missing tools are a failure (exit 1).
 #   bash ci/selftest-abi.sh
 cd "$(dirname "$0")/.." || exit 2
 ROOT="$PWD"
 for t in xbps-create xbps-rindex xbps-install xbps-query; do
-    command -v "$t" >/dev/null 2>&1 || { echo "SKIPPED: $t not found, the xbps-based tests did not run"; exit 0; }
+    command -v "$t" >/dev/null 2>&1 || { echo "SKIPPED: $t not found, the xbps-based tests did not run"; [ "${REQUIRE_XBPS:-0}" = 1 ] && exit 1; exit 0; }
 done
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 export XB_SYNC_TRIES=1 ARCH=x86_64
@@ -330,8 +331,120 @@ out="$(bash ci/shadow-check "$OWN" 2>/dev/null | tab)"
 check "breaks line for hyprpicker" grep -qx 'breaks@hyprutils@hyprpicker@libhyprutils.so.10' <<< "$out"
 
 echo "45. no official repository configured on the machine -> falls back to OFFICIAL_DEFAULT"
-out="$(env -u OFFICIAL_REPOS OFFICIAL_DEFAULT="$OFF" bash ci/abi-scan "$T/own1" 2>/dev/null | tab)"
+out="$(env -u OFFICIAL_REPOS XB_DEFAULT_REPO="$OFF" bash ci/abi-scan "$T/own1" 2>/dev/null | tab)"
 check "still works" grep -qx 'stale@noctalia@libjxl.so.0.12' <<< "$out"
+# ---------- fixes of the review of the first version ------------------------------------------------------------------
+# a tiny web server for "the repository is a URL" (the hourly watcher reads your GitHub release that way)
+SRV_PIDS=""
+serve() { # <dir> -> echoes the URL
+    local port; port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+    ( cd "$1" && exec python3 -m http.server "$port" --bind 127.0.0.1 >/dev/null 2>&1 ) &
+    SRV_PIDS="$SRV_PIDS $!"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do curl -fsS -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null && break; sleep 0.3; done
+    echo "http://127.0.0.1:$port"
+}
+trap 'kill $SRV_PIDS 2>/dev/null; rm -rf "$T"' EXIT
+
+if command -v python3 >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
+echo "41. (claim 3) a repository served over HTTP is checked like a local one"
+URL="$(serve "$T/own1")"
+out="$(bash ci/abi-scan "$URL" 2>/dev/null | tab)"
+check "noctalia found through the URL" grep -qx 'stale@noctalia@libjxl.so.0.12' <<< "$out"
+check "nordend found through the URL" grep -qx 'stale@nordend@libjxl.so.0.12' <<< "$out"
+check "healthy package not reported" bash -c "! grep -q fine <<< '$out'"
+check "same answer as the local directory" test "$out" = "$(bash ci/abi-scan "$T/own1" 2>/dev/null | tab)"
+
+echo "42. (claims 3/4) a SIGNED repository over HTTP: the key question must not break the check"
+if command -v openssl >/dev/null 2>&1; then
+    SIG="$T/own_signed"; mkdir -p "$SIG"; cp "$T"/own1/*.xbps "$SIG"/
+    openssl genrsa -out "$T/key.pem" 2048 2>/dev/null
+    xbps-rindex -a "$SIG"/*.xbps >/dev/null 2>&1
+    xbps-rindex --sign --signedby "test <t@t>" --privkey "$T/key.pem" "$SIG" >/dev/null 2>&1
+    xbps-rindex --sign-pkg --privkey "$T/key.pem" "$SIG"/*.xbps >/dev/null 2>&1
+    SURL="$(serve "$SIG")"
+    out="$(bash ci/abi-scan "$SURL" 2>/dev/null | tab)"
+    check "signed repo: noctalia found" grep -qx 'stale@noctalia@libjxl.so.0.12' <<< "$out"
+    check "signed repo: shadow-check runs too" bash -c "bash ci/shadow-check '$SURL' >/dev/null 2>&1"
+    # the mechanism, so a future xbps that stops asking is noticed: plain -y with nothing on stdin
+    R="$(mktemp -d -p "$T")"; mkdir -p "$R/etc/xbps.d" "$R/var/db/xbps"
+    check "(documents the cause) xbps-install -Sy with closed stdin fails on the key question" bash -c "! xbps-install -S -y -r '$R' -C '$R/etc/xbps.d' -R '$SURL' </dev/null >/dev/null 2>&1"
+else
+    echo "  skip openssl missing"
+fi
+else
+    echo "  skip python3/curl missing (tests 41-42)"
+fi
+
+echo "43. (claim 2) a machine without any xbps configuration falls back to the default official repository"
+if ls /usr/share/xbps.d/*.conf /etc/xbps.d/*.conf >/dev/null 2>&1 && grep -qh '^[[:space:]]*repository=' /usr/share/xbps.d/*.conf /etc/xbps.d/*.conf 2>/dev/null; then
+    echo "  skip this machine has its own xbps repository configuration"
+else
+    out="$(unset OFFICIAL_REPOS; XB_DEFAULT_REPO="$OFF" bash ci/abi-scan "$T/own1" 2>/dev/null | tab)"
+    check "default repository used: libjxl case still found" grep -qx 'stale@noctalia@libjxl.so.0.12' <<< "$out"
+    out="$(unset OFFICIAL_REPOS; XB_DEFAULT_REPO="$T/nowhere" bash ci/abi-scan "$T/own1" 2>/dev/null | tab)"
+    check "unreachable default -> skipped line, not a crash" grep -q '^skipped@' <<< "$out"
+fi
+
+# a git repository with automatic-rebuild commits, for the watcher
+gitw() { # <dir> <commit subject>...
+    local d="$1"; shift; mkdir -p "$d"
+    ( cd "$d" && { [ -d .git ] || git init -q; for m in "$@"; do git -c user.name=t -c user.email=t@t commit -q --allow-empty -m "$m"; done; } )
+}
+runwatch_in() { ( cd "$1" && PATH="$T:$PATH" C="$C" OWN_REPO_URL="$2" GITHUB_REPOSITORY=x/y RUN_URL=http://run WATCH_MIN_GAP_HOURS=3 env "${@:3}" bash "$ROOT/ci/watch-official" > "$C/out.txt" 2>&1 ); }
+
+echo "44. (claim 10) stale packages that were already rebuilt 3 times in 7 days -> no build is started"
+setupg 44; echo 0 > "$C/recent"
+gitw "$T/g44" "start" "[abi-rebuild] noctalia nordend" "[abi-rebuild] noctalia nordend" "[abi-rebuild] noctalia nordend"
+runwatch_in "$T/g44" "$T/own1" ABI_COOLDOWN_HOURS=0
+eq "no build started" 0 "$(gh_calls 'workflow run')"
+check "says it gave up and why" grep -q 'did not fix it' "$C/out.txt"
+
+echo "45. (claim 10) rebuilt within the cooldown -> waits, no build"
+setupg 45; echo 0 > "$C/recent"
+gitw "$T/g45" "start" "[abi-rebuild] noctalia nordend"
+runwatch_in "$T/g45" "$T/own1"
+eq "no build started" 0 "$(gh_calls 'workflow run')"
+check "says it waits" grep -q 'waiting' "$C/out.txt"
+
+echo "46. (claim 10) only ONE of the stale packages is stuck -> the other still gets its build"
+setupg 46; echo 0 > "$C/recent"
+gitw "$T/g46" "start" "[abi-rebuild] noctalia" "[abi-rebuild] noctalia" "[abi-rebuild] noctalia"
+runwatch_in "$T/g46" "$T/own1" ABI_COOLDOWN_HOURS=0
+eq "build started for nordend" 1 "$(gh_calls 'workflow run build.yml')"
+check "mentions noctalia as stuck" grep -q 'noctalia is stale and' "$C/out.txt"
+
+echo "47. (claim 10) exact names: bumps of noctalia-greeter do not count for noctalia"
+setupg 47; echo 0 > "$C/recent"
+gitw "$T/g47" "start" "[abi-rebuild] noctalia-greeter" "[abi-rebuild] noctalia-greeter" "[abi-rebuild] noctalia-greeter"
+runwatch_in "$T/g47" "$T/own1" ABI_COOLDOWN_HOURS=0
+eq "build started" 1 "$(gh_calls 'workflow run build.yml')"
+
+echo "48. (claim 1) install-xbps-static: default directory is writable without root, tools end up on the PATH"
+if command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1 && command -v xz >/dev/null 2>&1; then
+    FT="$T/fake-static"; mkdir -p "$FT/usr/bin"
+    for t in install query rindex create; do printf '#!/bin/sh\necho fake\n' > "$FT/usr/bin/xbps-$t.static"; chmod +x "$FT/usr/bin/xbps-$t.static"; done
+    ( cd "$FT" && tar -cJf "$T/xbps-static.tar.xz" usr )
+    RT="$T/runner-temp"; mkdir -p "$RT"; : > "$T/gh_path"; had_opt=0; [ -e /opt/xbps ] && had_opt=1
+    out="$(env -i PATH=/usr/bin:/bin HOME="$T" RUNNER_TEMP="$RT" GITHUB_PATH="$T/gh_path" XBPS_STATIC_URL="file://$T/xbps-static.tar.xz" bash ci/install-xbps-static 2>&1)"; rc=$?
+    eq "exit 0" 0 "$rc"
+    check "installed under RUNNER_TEMP, not /opt" test -x "$RT/xbps-static/bin/xbps-install"
+    check "all four tools linked without the .static suffix" test -x "$RT/xbps-static/bin/xbps-create"
+    check "directory added to GITHUB_PATH" grep -qx "$RT/xbps-static/bin" "$T/gh_path"
+    check "nothing created in /opt" test "$([ -e /opt/xbps ] && echo 1 || echo 0)" = "$had_opt"
+    out="$(env -i PATH=/usr/bin:/bin HOME="$T" TMPDIR="$T/tmpd" XBPS_STATIC_URL="file://$T/xbps-static.tar.xz" bash ci/install-xbps-static "/proc/nope" 2>&1)"; rc=$?
+    eq "an unwritable directory -> exit 1 with a clear message" 1 "$rc"
+    check "message names the directory" grep -q 'cannot create /proc/nope' <<< "$out"
+else
+    echo "  skip curl/tar/xz missing"
+fi
+
+echo "49. (claim 11) check-abi matches the package name exactly (foo does not pick up foo-2d)"
+OWN="$T/own49"; mkdir -p "$T/w49/pkgs/foo" "$T/w49/repo"
+mkpkg "$OWN" foo-2d-9_1 "" "libjxl.so.0.12 libc.so.6" "$G"; mkpkg "$OWN" foo-1_1 "" "libjxl.so.0.12 libc.so.6" "$G"; index "$OWN"
+mkdir -p "$T/w49/repo/binpkgs"; cp "$OWN"/*.xbps "$OWN"/*-repodata "$T/w49/repo/binpkgs/" 2>/dev/null
+printf 'pkgname=foo\nversion=1\nrevision=1\n' > "$T/w49/pkgs/foo/template"
+( cd "$T/w49" && REPO_DIR="$T/w49/repo" PKGS_DIR="$T/w49/pkgs" REPORT="$T/w49/r.txt" bash "$ROOT/ci/check-abi" >/dev/null 2>&1 )
+eq "foo bumped normally (published foo-1_1 matched, not foo-2d-9_1)" "revision=2" "$(grep '^revision=' "$T/w49/pkgs/foo/template")"
 
 echo
 echo "passed: $pass  failed: $fail"

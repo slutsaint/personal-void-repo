@@ -41,15 +41,10 @@ rm -f .abi_ran
 
 say() { echo "check-abi: $*"; }
 rep() { echo "$*" >> "$REPORT"; }
-re_escape() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|/]/\\&/g'; }
-# commits (within <time spec>) whose SUBJECT "[abi-rebuild] a b c" lists exactly this package
-bump_commits() { # name since
-    [ -d .git ] || return 0
-    git log --since="$2" -E --grep="^\[abi-rebuild\] (.* )?$(re_escape "$1")( .*)?$" --format='%h %s' 2>/dev/null |
-        awk -v n="$1" '{ sub(/^[^ ]+ /, ""); m = split($0, w, " "); for (i = 2; i <= m; i++) if (w[i] == n) { c++; break } } END { print c + 0 }'
-}
-
-out="$("$HERE/abi-scan" "$BIN" 2>/dev/null)"; scan_rc=$?
+# shellcheck source=ci/lib-bumps.sh
+. "$HERE/lib-bumps.sh"
+# stderr stays visible in the log (abi-scan explains itself there); stdout is the machine-readable result
+out="$("$HERE/abi-scan" "$BIN")"; scan_rc=$?
 if [ "$scan_rc" -ne 0 ]; then
     why="$(printf '%s\n' "$out" | sed -n 's/^skipped\t//p' | head -n 1)"
     say "could not run the check (${why:-unknown reason}); doing nothing this time"
@@ -79,6 +74,8 @@ while IFS="$TAB" read -r kind name info; do
     for f in "$BIN/$name"-[0-9]*."$ARCH".xbps; do
         [ -e "$f" ] || continue
         b="${f##*/}"; b="${b%."$ARCH".xbps}"
+        # exact name only: "foo-[0-9]*" also matches a package called "foo-2d"
+        [ "$(printf '%s' "$b" | sed -E 's/-[^-]+_[0-9]+$//')" = "$name" ] || continue
         if [ -z "$pubf" ] || [ "$(printf '%s\n%s\n' "$b" "$pubf" | sort -V | tail -n 1)" = "$b" ]; then pubf="$b"; fi
     done
     tv="$(sed -n 's/^version=//p' "$tpl" | head -n1 | tr -d '"')"; tr_="$(sed -n 's/^revision=//p' "$tpl" | head -n1 | tr -d '"')"

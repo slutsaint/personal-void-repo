@@ -307,6 +307,56 @@ printf '   SONAME: libloop.so.1 <-> UNKNOWN PKG PLEASE FIX!\n' > "$C/log.last"; 
 check "at most 1 + 2 attempts" test "$(cnt)" -le 3
 check "failed" fl
 
+echo "35. (claim 7) a package without -devel that ships the .pc file is accepted (wayland-protocols, glm)"
+setup 35; echo 'meson.build:5:0: ERROR: Dependency "wayland-protocols" not found, tried pkgconfig' > "$C/log.1"
+echo 'wayland-protocols-1.40_1  /usr/share/pkgconfig/wayland-protocols.pc' > "$C/xl.db"; echo 'makedepends="wayland-protocols ' > "$C/ok.2"; runit
+check "wayland-protocols added to makedepends" has '^makedepends="wayland-protocols '
+check "built" grep -qx p "$W/.built"
+
+echo "36. -devel wins when both exist; -dbg is never chosen"
+setup 36; echo 'meson.build:5:0: ERROR: Dependency "libbar" not found, tried pkgconfig' > "$C/log.1"
+printf 'libbar-1_1  /usr/lib/pkgconfig/libbar.pc\nlibbar-devel-1_1  /usr/lib/pkgconfig/libbar.pc\nlibbar-dbg-1_1  /usr/lib/pkgconfig/libbar.pc\n' > "$C/xl.db"; echo 'makedepends="libbar-devel ' > "$C/ok.2"; runit
+check "libbar-devel chosen" has '^makedepends="libbar-devel '
+check "dbg not added" bash -c "! grep -q 'libbar-dbg' '$W/pkgs/p/template'"
+
+echo "37. (claim 8) cmake lists two config names and only the lowercase one exists"
+setup 37; cat > "$C/log.1" <<'EOF2'
+CMake Error at CMakeLists.txt:12 (find_package):
+  Could not find a package configuration file provided by "glm" with any of
+  the following names:
+
+    glmConfig.cmake
+    glm-config.cmake
+
+  Add the installation prefix of "glm" to CMAKE_PREFIX_PATH.
+EOF2
+echo 'glm-devel-1_1  /usr/lib/cmake/glm/glm-config.cmake' > "$C/xl.db"; echo 'glm-devel' > "$C/ok.2"; runit
+check "glm-devel added although only the second name exists" has 'glm-devel'
+check "built" grep -qx p "$W/.built"
+
+echo "38. (claim 8) 'Could NOT find PkgConfig' means the pkg-config PROGRAM"
+setup 38; cat > "$C/log.1" <<'EOF2'
+CMake Error at /usr/share/cmake/Modules/FindPackageHandleStandardArgs.cmake:230 (message):
+  Could NOT find PkgConfig (missing: PKG_CONFIG_EXECUTABLE)
+EOF2
+sed -i 's/^hostmakedepends="pkg-config"/hostmakedepends=""/' "$W/pkgs/p/template"
+echo 'pkgconf-2_1  /usr/bin/pkg-config' > "$C/xl.db"; echo '^hostmakedepends="pkgconf ' > "$C/ok.2"; runit
+check "pkgconf added to hostmakedepends" has '^hostmakedepends="pkgconf '
+
+echo "39. (claim 9) listed in hostmakedepends does not block makedepends"
+setup 39; sed -i 's/^hostmakedepends="pkg-config"/hostmakedepends="pkg-config libfoo-devel"/' "$W/pkgs/p/template"
+echo 'meson.build:5:0: ERROR: Dependency "libfoo" not found, tried pkgconfig' > "$C/log.1"
+echo 'libfoo-devel-1_1  /usr/lib/pkgconfig/libfoo.pc' > "$C/xl.db"; echo 'makedepends="libfoo-devel ' > "$C/ok.2"; runit
+check "libfoo-devel added to makedepends too" has '^makedepends="libfoo-devel '
+check "built" grep -qx p "$W/.built"
+
+echo "40. (claim 9) already in makedepends and the error persists -> still refused"
+setup 40; sed -i 's/^makedepends="zlib-devel"/makedepends="zlib-devel libfoo-devel"/' "$W/pkgs/p/template"
+echo 'meson.build:5:0: ERROR: Dependency "libfoo" not found, tried pkgconfig' > "$C/log.last"
+echo 'libfoo-devel-1_1  /usr/lib/pkgconfig/libfoo.pc' > "$C/xl.db"; runit
+check "failed" fl
+check "report says already listed" rpt 'already listed in makedepends'
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" = 0 ]

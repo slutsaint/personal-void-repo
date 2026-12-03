@@ -1,10 +1,15 @@
 .abi_bumped
+.abi_ran
+.abi_stuck
 .autofixed
 .built
 .failed
 .lint_failed
 .list
 .network_failed
+.shadow_warn
+.shlibs_changed
+.shlibs_drift
 .to_build/
 build-report.txt
 key.pem

@@ -92,8 +92,16 @@ check "good kept" grep -qx good "$W/.built"
 
 echo "5. common/shlibs says it provides a soname it does not"
 setup 5 "lib:1:1"; echo "libx.so.5 lib-1_1" > "$W/common/shlibs"; echo "libx.so.6" > "$C/shlib-provides.lib"; runit
-check "mismatch reported" grep -q 'libx.so.5' "$W/report.txt"
-check "rejected" grep -q '^lib ' "$W/.failed"
+check "soname moved: reported" grep -q 'libx.so.5' "$W/report.txt"
+check "soname moved: NOT rejected (update-shlibs repairs the line)" test ! -s "$W/.failed"
+check "soname moved: package file kept" xb lib-1_1
+check "soname moved: still in .built" grep -qx lib "$W/.built"
+check "soname moved: drift recorded" grep -q '^lib: libx.so.5 -> libx.so.6' "$W/.shlibs_drift"
+
+echo "5b. common/shlibs says a library it does not provide at all"
+setup 5b "lib:1:1"; echo "libx.so.5 lib-1_1" > "$W/common/shlibs"; echo "liby.so.1" > "$C/shlib-provides.lib"; runit
+check "other library: rejected" grep -q '^lib ' "$W/.failed"
+check "other library: file deleted" bash -c "! compgen -G '$W/repo/binpkgs/lib-*'"
 
 echo "6. common/shlibs asks for a newer version than built"
 setup 6 "lib:1.0:1"; echo "libx.so.5 lib-1.1_1" > "$W/common/shlibs"; echo "libx.so.5" > "$C/shlib-provides.lib"; runit

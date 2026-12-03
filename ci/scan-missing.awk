@@ -4,7 +4,7 @@
 # Input: a build log with colour codes already removed.
 # Output, one line per distinct finding, in log order:  kind<TAB>name[<TAB>extra]
 #   pc        <module>               a pkg-config module (a library)             -> makedepends
-#   cmakecfg  <Pkg> <file.cmake>     a cmake package configuration file          -> makedepends
+#   cmakecfg  <Pkg> <file.cmake>...  a cmake package configuration file (all names cmake tried, space separated) -> makedepends
 #   find      <Name>                 cmake "Could NOT find <Name>" (module mode)  -> makedepends, looked up as <name>.pc
 #   prog      <program>              a program that was not found                -> hostmakedepends
 #   header    <foo.h>                a header that was not found                 -> suggestion only, never applied
@@ -20,6 +20,7 @@ function emit(kind, a, b,    key) {
     seen[key] = 1
     if (b != "") print kind "\t" a "\t" b; else print kind "\t" a
 }
+function flushcfg() { if (cfgwant && cfgfiles != "") emit("cmakecfg", cfgpkg, cfgfiles); cfgwant = 0; cfgfiles = "" }
 function modname(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]*[<>=!].*$/, "", s); sub(/[ \t].*$/, "", s); return s }
 
 { sub(/\r$/, "") }
@@ -45,7 +46,7 @@ inblock {
 }
 
 # --- cmake blocks ---------------------------------------------------------------------------------------------------------
-/^CMake Error/   { err = 1; cfgwant = 0 }
+/^CMake Error/   { flushcfg(); err = 1 }
 /^CMake Warning/ { err = 0 }
 
 # older cmake: "No package 'x' found" / "Package 'x', required by ..., not found" first, THEN "A required package was not found"
@@ -58,12 +59,17 @@ match($0, /Package .[A-Za-z0-9._+-]+., required by .*not found/) {
 
 # cmake config mode: which file did it look for?
 match($0, /Could not find a package configuration file provided by "[^"]+"/) {
-    if (err) { s = substr($0, RSTART, RLENGTH); sub(/^[^"]*"/, "", s); sub(/"$/, "", s); cfgpkg = s; cfgwant = 1 }
+    if (err) { s = substr($0, RSTART, RLENGTH); sub(/^[^"]*"/, "", s); sub(/"$/, "", s); cfgpkg = s; cfgwant = 1; cfgfiles = "" }
     next }
-cfgwant && /^[ \t]+[A-Za-z0-9._+-]+[Cc]onfig\.cmake[ \t]*$/ { s = $0; gsub(/[ \t]/, "", s); emit("cmakecfg", cfgpkg, s); cfgwant = 0; next }
+# CMake lists every file name it tried (FooConfig.cmake, foo-config.cmake): collect ALL of them, space separated, so a
+# library that ships only the lowercase variant is found too. The list ends at the first line that is not a file name.
+cfgwant && /^[ \t]+[A-Za-z0-9._+-]+[Cc]onfig\.cmake[ \t]*$/ { s = $0; gsub(/[ \t]/, "", s); cfgfiles = (cfgfiles == "" ? s : cfgfiles " " s); next }
+cfgwant && cfgfiles != "" { flushcfg() }
 
 # cmake module mode: "  Could NOT find OpenGL (missing: ...)" inside an error (the optional "-- Could NOT find" status lines are no errors)
-err && /^[ \t]+Could NOT find [A-Za-z0-9._+-]+/ { s = $0; sub(/^[ \t]+Could NOT find /, "", s); sub(/[ \t(].*$/, "", s); emit("find", s); next }
+# "Could NOT find PkgConfig" is the pkg-config PROGRAM (there is no PkgConfig.pc to look up)
+err && /^[ \t]+Could NOT find [A-Za-z0-9._+-]+/ { s = $0; sub(/^[ \t]+Could NOT find /, "", s); sub(/[ \t(].*$/, "", s)
+    if (s == "PkgConfig") emit("prog", "pkg-config"); else emit("find", s); next }
 
 # cmake find_program(): "  Could not find WSCAN using the following names: a, b"
 err && /^[ \t]+Could not find [A-Za-z0-9_]+ using the following names:/ {
@@ -85,3 +91,5 @@ match($0, /[ :]([A-Za-z0-9._+-]+): (command )?not found[ ]*$/) {
 # --- compiler -----------------------------------------------------------------------------------------------------------------
 match($0, /fatal error: [A-Za-z0-9._+\/-]+: No such file or directory/) {
     s = substr($0, RSTART, RLENGTH); sub(/^fatal error: /, "", s); sub(/: No such file.*$/, "", s); emit("header", s); next }
+
+END { flushcfg() }

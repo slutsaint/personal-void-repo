@@ -49,6 +49,8 @@ jobs:
           git config --global --add safe.directory '*' || true
       - uses: actions/checkout@v4
         if: steps.tools.outputs.ok == '1'
+        with:
+          fetch-depth: 0     # the watcher reads the [abi-rebuild] history to know what was already tried
       - name: compare the published repository with the official one
         if: steps.tools.outputs.ok == '1'
         shell: bash

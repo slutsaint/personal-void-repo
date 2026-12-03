@@ -54,13 +54,11 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: xbps tools (the xbps-based tests use the real thing; they are skipped if this fails)
-        continue-on-error: true
-        run: |
-          sudo mkdir -p /opt/xbps
-          sudo chown "$USER" /opt/xbps
-          bash ci/install-xbps-static
+      - name: xbps tools (the xbps-based tests use the real thing)
+        run: bash ci/install-xbps-static
       - name: self-tests
+        env:
+          REQUIRE_XBPS: "1"     # a missing xbps is a failure here, never a silent "SKIPPED, all green"
         run: |
           rc=0
           for t in ci/selftest-*.sh; do echo "::group::$t"; bash "$t" || rc=1; echo "::endgroup::"; done

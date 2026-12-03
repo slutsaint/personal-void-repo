@@ -6,12 +6,15 @@
 #   2. MISSING BUILD DEPENDENCY, read from the LAST matching error in the log:
 #        library  (meson "Dependency X not found", cmake/autotools "No package X found",
 #                  cmake "Could not find a package configuration file")
-#                 -> xlocate; if EXACTLY ONE "-devel" package ships the file -> makedepends
+#                 -> xlocate; if EXACTLY ONE package ships the file (a "-devel" one is preferred, one without
+#                    -devel such as wayland-protocols is accepted when there is no -devel) -> makedepends
+#                    (cmake config names: every name cmake tried is looked up; "Could NOT find PkgConfig" = the
+#                    pkg-config program)
 #        program  ("msgfmt: command not found", meson "Program X not found")
 #                 -> xlocate; EXACTLY ONE provider, or several where ci/program-hints names one
 #                    of them -> hostmakedepends (a -devel package is fine here, e.g. glib-devel)
 #        header   ("fatal error: foo.h: No such file") -> only a SUGGESTION in the report, never applied
-#      Max 5 additions per package; a name is never added twice.
+#      Max 15 additions per package; a name is never added twice.
 #
 # Anything else fails cleanly: the template is restored, nothing is published
 # for that package, and the reason is written to the report (build-report.txt).
@@ -108,6 +111,15 @@ xlocate_pkgs() {
             else if (path in ok) print $1 }' | sed -E 's/-[^-]+_[0-9]+$//' | sort -u
 }
 
+# field_text <field> <template>   what is inside <field>="..." (one or several lines), nothing else.
+# "Already listed" must only look at the field we are about to extend: a package in hostmakedepends does not
+# satisfy a missing makedepends entry (they are different things to xbps-src).
+field_text() {
+    awk -v f="$1" 'on == 0 && index($0, f "=\"") == 1 { on = 1; s = substr($0, length(f) + 3)
+                       if (s ~ /"/) { sub(/".*/, "", s); print s; on = 0 } else print s; next }
+                   on { if ($0 ~ /"/) { s = $0; sub(/".*/, "", s); print s; on = 0 } else print }' "$2"
+}
+
 # Sets LOOKUP_PKG (the chosen package) and LOOKUP_CANDS (all candidates, space separated).
 # Return: 0 chosen, 1 none/ambiguous, 2 xlocate unusable.  Call directly, not inside $(...).
 # kind: pc | cmakecfg | find | prog
@@ -117,11 +129,20 @@ lookup_pkg() { # kind name [extra]
     LOOKUP_PKG=""; LOOKUP_CANDS=""
     xlocate_sync_once || return 2
     case "$kind" in
-        pc)       cands="$(xlocate_pkgs "/pkgconfig/${name}.pc" "/usr/lib/pkgconfig/${name}.pc${nl}/usr/lib64/pkgconfig/${name}.pc${nl}/usr/lib32/pkgconfig/${name}.pc${nl}/usr/share/pkgconfig/${name}.pc" | grep -E -- '-devel$')" ;;
-        cmakecfg) cands="$(xlocate_pkgs "/${extra}" "" "$extra" | grep -E -- '-devel$')" ;;
+        pc)       cands="$(xlocate_pkgs "/pkgconfig/${name}.pc" "/usr/lib/pkgconfig/${name}.pc${nl}/usr/lib64/pkgconfig/${name}.pc${nl}/usr/lib32/pkgconfig/${name}.pc${nl}/usr/share/pkgconfig/${name}.pc")" ;;
+        # cmake names every file it tried (FooConfig.cmake foo-config.cmake): any of them may be the one that exists
+        cmakecfg) cands="$(for f in $extra; do xlocate_pkgs "/$f" "" "$f"; done)" ;;
         find)     lname="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"   # cmake "Could NOT find OpenGL": try opengl.pc, libopengl.pc
-                  cands="$(for n in "$lname" "lib$lname"; do xlocate_pkgs "/pkgconfig/$n.pc" "$(printf "/usr/%s/pkgconfig/$n.pc\n" lib lib64 lib32 share)"; done | grep -E -- '-devel$')" ;;
+                  cands="$(for n in "$lname" "lib$lname"; do xlocate_pkgs "/pkgconfig/$n.pc" "$(printf "/usr/%s/pkgconfig/$n.pc\\n" lib lib64 lib32 share)"; done)" ;;
         prog)     cands="$(xlocate_pkgs "/${name}" "/usr/bin/${name}${nl}/bin/${name}${nl}/usr/sbin/${name}${nl}/sbin/${name}" | grep -vE -- '-(dbg|doc)$')" ;;
+    esac
+    # A -devel package is the normal provider of a .pc / cmake file. When there is none, a package that ships the file
+    # itself is accepted (wayland-protocols, glm, ... have no -devel): the file is the proof, not the name.
+    # Never a -dbg/-doc/-32bit package. If several remain the answer is "ambiguous", as before.
+    case "$kind" in
+        pc|cmakecfg|find)
+            cands="$(printf '%s\n' "$cands" | grep -vE -- '-(dbg|doc|32bit)$')"
+            if printf '%s\n' "$cands" | grep -qE -- '-devel$'; then cands="$(printf '%s\n' "$cands" | grep -E -- '-devel$')"; fi ;;
     esac
     cands="$(printf '%s\n' "$cands" | grep -E -- '^[A-Za-z0-9._+-]+$' | sort -u)"
     n="$(printf '%s\n' "$cands" | grep -c .)"
@@ -222,8 +243,8 @@ build_pkg() { # arch pkg
                         reason="lookup returned an unexpected package name, not touching anything"
                     elif [ "$cand" = "$pkg" ]; then
                         reason="the only provider is the package itself"
-                    elif grep -qE "(^|[^A-Za-z0-9._+-])$(printf '%s' "$cand" | sed 's/[.+]/\\&/g')([^A-Za-z0-9._+-]|\$)" "$tpl"; then
-                        reason="'$cand' is already listed in the template but the error persists"
+                    elif field_text "$field" "$tpl" | grep -qE "(^|[^A-Za-z0-9._+-])$(printf '%s' "$cand" | sed 's/[.+]/\\&/g')([^A-Za-z0-9._+-]|\$)"; then
+                        reason="'$cand' is already listed in $field but the error persists"
                     fi
                 fi
 

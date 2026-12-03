@@ -30,7 +30,7 @@ xb_index_dir; rc=$?
 if [ "$rc" = 2 ]; then err "no published packages, nothing to check"; exit 0; fi
 if [ "$rc" != 0 ]; then echo "skipped${TAB}could not read the repository $OWN"; exit 3; fi
 
-if ! xb_prepare; then
+if ! xb_prepare "$OWN"; then
     echo "skipped${TAB}could not reach the official Void repositories ($(tail -n 1 "$XB_ROOT/.sync" 2>/dev/null))"
     exit 3
 fi

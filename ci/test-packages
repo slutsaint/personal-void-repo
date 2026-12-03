@@ -13,6 +13,9 @@
 # deleted, it leaves .built/.autofixed, and it is appended to .failed and the report.
 # The other packages are unaffected.
 #
+# A package whose soname moved (common/shlibs says libx.so.5, it provides libx.so.6) is NOT rejected: that is what
+# ci/update-shlibs repairs (the package is listed in .shlibs_drift). Only a library it does not provide at all is.
+#
 # Env: REPO_DIR PKGS_DIR COMMON_DIR ARCH REPORT SMOKE_FILE   (xbps-install, xbps-query, ldd from PATH)
 #      ROOT_PREFIX (tests only): prepended to file paths when looking at installed files
 # Exit 0 even when packages failed (the workflow decides); non-zero only if this script itself breaks.
@@ -37,6 +40,7 @@ reject() { # pkg reason
 }
 
 touch .built .autofixed .failed .lint_failed
+: > .shlibs_drift
 # a package whose template failed lint must never be published, even if xbps-src built it as a dependency
 while read -r p; do
     [ -n "$p" ] || continue
@@ -55,7 +59,12 @@ want_of() { # pkg -> version_revision from the template
 }
 
 # 1. install -------------------------------------------------------------------------------------------------
-if ! out="$(xbps-install -Sy -R "$BIN" "${PKGS[@]}" 2>&1)"; then
+# First only sync, with the key question answered. The repository is signed (the release packages that were
+# downloaded are indexed with the real key), and a signed repo makes xbps ask "Do you want to import this public
+# key?"; with nothing on stdin that FAILS even with -y (xbps 0.60.7), and the real error of the install was then
+# buried under it. The installs below run without -S, which does not ask.
+yes 2>/dev/null | xbps-install -S -y -R "$BIN" >/dev/null 2>&1
+if ! out="$(xbps-install -y -R "$BIN" "${PKGS[@]}" 2>&1)"; then
     say "installing everything together failed; trying one by one to find the guilty package"
     echo "$out" | tail -n 15
     for p in "${PKGS[@]}"; do
@@ -93,6 +102,17 @@ if [ -f "$COMMON_DIR/shlibs" ]; then
             [ -n "$so" ] || continue
             prov="$(xbps-query -p shlib-provides "$p" 2>/dev/null | tr ' ' '\n')"
             if ! printf '%s\n' "$prov" | grep -qxF -- "$so"; then
+                # The SAME library under a new soname (libhyprutils.so.13 -> .so.14): the package is fine, the line in
+                # common/shlibs is out of date. Rejecting it would delete the new build, and ci/update-shlibs (which
+                # runs after this script) would then have nothing to read: the self-healing would fail exactly on
+                # the case it exists for. So: keep the package, remember the drift, update-shlibs fixes the line and
+                # the dependents are rebuilt by the follow-up run.
+                if printf '%s\n' "$prov" | grep -qE -- "^${so%%.so*}\\.so"; then
+                    say "$p: common/shlibs lists $so but the package provides $(echo "$prov" | tr '\n' ' '): same library, new soname; ci/update-shlibs will correct the line"
+                    echo "$p: $so -> $(echo "$prov" | grep -E -- "^${so%%.so*}\\.so" | tr '\n' ' ')" >> .shlibs_drift
+                    rep "$p: soname changed ($so -> $(echo "$prov" | grep -E -- "^${so%%.so*}\\.so" | tr '\n' ' ')), common/shlibs is corrected automatically"
+                    continue
+                fi
                 reject "$p" "common/shlibs says it provides $so but it provides: $(echo "$prov" | tr '\n' ' '). Fix the soname in common/shlibs"
                 continue 2
             fi

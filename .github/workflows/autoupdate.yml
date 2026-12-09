@@ -91,3 +91,21 @@ jobs:
           elif [ -n "$open" ]; then
             gh issue close "$open" --comment "Recovered: last run checked everything without problems."
           fi
+
+      # A package pinned to a series (hyprutils 0.14.x ...) never moves to a newer series by itself.
+      # autoupdate.sh only reports it; this opens ONE issue and closes it when the pin is changed.
+      - name: report newer upstream series for pinned packages
+        if: ${{ always() && steps.updates.conclusion == 'success' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTICES: ${{ steps.updates.outputs.notices }}
+          SERIES_CHECKED: ${{ steps.updates.outputs.series_checked }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # an unreachable upstream proves nothing: then leave the issue as it is
+          if [ "$SERIES_CHECKED" != true ] && [ -z "$NOTICES" ]; then
+            echo "not every upstream could be asked this time; leaving the issue as it is"; exit 0
+          fi
+          [ -n "$NOTICES" ] && printf '%s\n' "$NOTICES" > "$RUNNER_TEMP/series_notices" || : > "$RUNNER_TEMP/series_notices"
+          bash ci/alert-note newer-series "A pinned package has a newer upstream series (change its pin in autoupdate.sh to follow it)" "$RUNNER_TEMP/series_notices"

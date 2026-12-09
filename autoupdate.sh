@@ -9,8 +9,10 @@
 #   * seds/greps are anchored to line start (^version=), so other lines are never edited
 #   * never "updates" to an older version (compared with sort -V)
 #   * always exits 0: the workflow decides what is worth alerting about
+#   * a package pinned to a series (pattern '^v(0\.14\.[0-9]+)$') also gets a NOTICE when upstream released
+#     something newer outside that series; nothing is edited for it (output: notices, series_checked)
 #
-# Env (all optional): PKGS_DIR, GIT_BASE (tests), GITHUB_OUTPUT, GITHUB_STEP_SUMMARY
+# Env (all optional): PKGS_DIR, GIT_BASE, RETRY_SLEEP (tests), GITHUB_OUTPUT, GITHUB_STEP_SUMMARY
 set -u
 
 PKGS_DIR=${PKGS_DIR:-./pkgs}
@@ -18,8 +20,12 @@ GIT_BASE=${GIT_BASE:-https://github.com}
 OUT=${GITHUB_OUTPUT:-/dev/null}
 SUMMARY=${GITHUB_STEP_SUMMARY:-/dev/null}
 
+GENERIC_TAG='^v([0-9]+\.[0-9]+\.[0-9]+)$'   # a plain release tag: anything else in a pattern below is a pin
 updates=()
 failures=()
+notices=()
+tracked=()
+series_ok=1
 
 fail() { # pkg message
     printf '::warning::%s: %s\n' "$1" "$2"
@@ -44,7 +50,7 @@ latest_tag_version() { # repo pattern
                 sort -V | tail -n1
             return 0
         fi
-        sleep $((i * 5))
+        sleep $((i * ${RETRY_SLEEP:-5}))
     done
     return 1
 }
@@ -78,6 +84,7 @@ check_github_tagged_updates() { # repo pkg pattern
     local repo=$1 pkg=$2 pattern=$3
     local t current latest raw url digest
     t=$(tpl "$pkg")
+    tracked+=("$repo"$'\t'"$pkg"$'\t'"$pattern")
     echo "Checking for updates for $pkg ($repo)"
 
     [ -f "$t" ] || { fail "$pkg" "no template at $t"; return; }
@@ -127,6 +134,21 @@ check_github_tagged_updates() { # repo pkg pattern
     updates+=("$pkg=$latest")
 }
 
+# A package pinned to a series (hyprutils 0.14.x ...) never sees a NEWER series by itself, so it would stay on the old
+# one for ever without anyone noticing. This only reports it. Needs one more git ls-remote per pinned package.
+check_new_series() { # repo pkg pinned-pattern
+    local repo=$1 pkg=$2 pattern=$3 current latest
+    current=$(tpl_get "$pkg" version)
+    [ -n "$current" ] || return 0
+    if ! latest=$(latest_tag_version "$repo" "$GENERIC_TAG"); then series_ok=0; return 0; fi
+    [ -n "$latest" ] || return 0
+    is_newer "$current" "$latest" || return 0
+    # still inside the pinned series: the normal update above takes care of it
+    printf 'v%s\n' "$latest" | grep -qE "$pattern" && return 0
+    notices+=("$pkg: upstream released $latest, this repo is pinned to a series and builds $current ($repo)")
+    echo "  newer series upstream: $pkg $current -> $latest (not touched)"
+}
+
 # ---- packages to track: repo  pkgname  tag-pattern ---------------------------------------
 check_github_tagged_updates noctalia-dev/noctalia          noctalia          '^v([0-9]+\.[0-9]+\.[0-9]+)$'
 check_github_tagged_updates noctalia-dev/noctalia-greeter  noctalia-greeter  '^v([0-9]+\.[0-9]+\.[0-9]+)$'
@@ -137,6 +159,12 @@ check_github_tagged_updates hyprwm/hyprlang           hyprlang          '^v(0\.6
 check_github_tagged_updates hyprwm/hyprlock           hyprlock          '^v(0\.9\.[0-9]+)$'
 # ---------------------------------------------------------------------------------------------
 
+for entry in "${tracked[@]}"; do
+    IFS=$'\t' read -r repo pkg pattern <<< "$entry"
+    [ "$pattern" = "$GENERIC_TAG" ] && continue
+    check_new_series "$repo" "$pkg" "$pattern"
+done
+
 {
     if [ "${#updates[@]}" -gt 0 ]; then
         echo "updates<<STRING"; printf '%s\n' "${updates[@]}"; echo "STRING"
@@ -144,6 +172,11 @@ check_github_tagged_updates hyprwm/hyprlock           hyprlock          '^v(0\.9
     if [ "${#failures[@]}" -gt 0 ]; then
         echo "failures<<STRING"; printf '%s\n' "${failures[@]}"; echo "STRING"
     fi
+    if [ "${#notices[@]}" -gt 0 ]; then
+        echo "notices<<STRING"; printf '%s\n' "${notices[@]}"; echo "STRING"
+    fi
+    # false = at least one upstream could not be asked, so "no notices" proves nothing (the workflow must not close the issue)
+    [ "$series_ok" = 1 ] && echo "series_checked=true" || echo "series_checked=false"
 } >> "$OUT"
 
 {
@@ -151,6 +184,9 @@ check_github_tagged_updates hyprwm/hyprlock           hyprlock          '^v(0\.9
     echo "updated: ${updates[*]:-none}"
     if [ "${#failures[@]}" -gt 0 ]; then
         echo; echo "problems:"; printf -- '- %s\n' "${failures[@]}"
+    fi
+    if [ "${#notices[@]}" -gt 0 ]; then
+        echo; echo "newer series upstream (pinned, not updated):"; printf -- '- %s\n' "${notices[@]}"
     fi
 } >> "$SUMMARY"
 

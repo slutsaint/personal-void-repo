@@ -1,0 +1,127 @@
+#!/bin/bash
+#
+# publish-release - upload this run's packages to the release, then delete the files nothing needs any more.
+#
+# It used to be `gh release upload ./*.xbps ./*.sig2 ./*-repodata --clobber`: every run re-uploaded every package
+# and nothing was ever deleted, so the release only grew (and GitHub allows at most 1000 assets per release).
+#
+# 1. UPLOAD  a .xbps that is already on the release with the SAME SIZE is skipped (a name-version_revision file
+#            never changes once it is built). .sig2 files and the repodata are always uploaded (tiny, and a new
+#            signing key must re-sign everything). Three calls in this order, so a client never reads an index that
+#            points at a file which is not there yet:  .xbps  ->  .sig2  ->  *-repodata  (last).
+# 2. PRUNE   per package and arch: keep the version the INDEX points to (asked from xbps itself, not guessed from
+#            file names) plus the newest KEEP_VERSIONS-1 others (a rollback, and clients that still hold the
+#            previous index). The rest goes, together with its .sig2. If xbps cannot tell which version the index has,
+#            nothing of that package is deleted. Anything that is not a package file (last-build.log, the repodata)
+#            is never touched. Pruning is skipped when the upload failed or the release could not be listed.
+#
+# Env: RELEASE_TAG (required)  REPO_DIR (./repo)  KEEP_VERSIONS (3)  ASSET_WARN (800)  DRY_RUN=1 (print only)
+#      GH (gh command, tests)  [GH_TOKEN, GITHUB_REPOSITORY for gh]
+# Exit: 1 only when an upload failed. Failing to prune is a warning.
+
+: "${REPO_DIR:=./repo}"
+: "${KEEP_VERSIONS:=3}"
+: "${ASSET_WARN:=800}"
+: "${GH:=gh}"
+[ -n "$RELEASE_TAG" ] || { echo "publish-release: RELEASE_TAG is required" >&2; exit 1; }
+BIN="$REPO_DIR/binpkgs"
+HERE="${BASH_SOURCE%/*}"
+# shellcheck source=ci/lib-xbps.sh
+. "$HERE/lib-xbps.sh"
+trap xb_cleanup EXIT
+TAB=$'\t'
+
+say()  { echo "publish-release: $*"; }
+warn() { echo "::warning::publish-release: $*"; }
+run()  { if [ "${DRY_RUN:-0}" = 1 ]; then echo "  (dry run) $*"; else "$@"; fi; }
+
+shopt -s nullglob
+[ -d "$BIN" ] || { echo "publish-release: $BIN does not exist" >&2; exit 1; }
+repodatas=("$BIN"/*-repodata)
+[ "${#repodatas[@]}" -gt 0 ] || { echo "publish-release: no *-repodata in $BIN, was the repository indexed and signed?" >&2; exit 1; }
+
+# --- what is on the release now: "name<TAB>size" (needs jq) ----------------------------------------------------
+declare -A ON_RELEASE=()
+listed=0
+if json="$($GH release view "$RELEASE_TAG" --json assets 2>/dev/null)" &&
+   lines="$(printf '%s' "$json" | jq -r '.assets[] | [.name, (.size | tostring)] | join("\t")' 2>/dev/null)"; then
+    listed=1
+    while IFS="$TAB" read -r n s; do [ -n "$n" ] && ON_RELEASE[$n]="$s"; done <<< "$lines"
+    say "the release has ${#ON_RELEASE[@]} asset(s)"
+else
+    warn "could not list the release: uploading everything and NOT pruning this time"
+fi
+
+# --- 1. upload -------------------------------------------------------------------------------------------------
+new_xbps=(); skipped=0
+for f in "$BIN"/*.xbps; do
+    b="${f##*/}"
+    if [ "${ON_RELEASE[$b]:-}" = "$(stat -c %s "$f")" ]; then skipped=$((skipped + 1)); else new_xbps+=("$f"); fi
+done
+sigs=("$BIN"/*.sig2)
+say "uploading ${#new_xbps[@]} package file(s) ($skipped already on the release, same size), ${#sigs[@]} signature(s), ${#repodatas[@]} index file(s)"
+upload_ok=1
+if [ "${#new_xbps[@]}" -gt 0 ]; then run "$GH" release upload "$RELEASE_TAG" "${new_xbps[@]}" --clobber || upload_ok=0; fi
+if [ "$upload_ok" = 1 ] && [ "${#sigs[@]}" -gt 0 ]; then run "$GH" release upload "$RELEASE_TAG" "${sigs[@]}" --clobber || upload_ok=0; fi
+if [ "$upload_ok" = 1 ]; then run "$GH" release upload "$RELEASE_TAG" "${repodatas[@]}" --clobber || upload_ok=0; fi
+if [ "$upload_ok" != 1 ]; then echo "::error::publish-release: an upload failed, nothing was pruned" >&2; exit 1; fi
+# the release now also holds what was just uploaded (the prune below must see the new versions too)
+for f in "${new_xbps[@]}" "${sigs[@]}" "${repodatas[@]}"; do ON_RELEASE[${f##*/}]="$(stat -c %s "$f")"; done
+
+# --- 2. prune --------------------------------------------------------------------------------------------------
+[ "$listed" = 1 ] || exit 0
+
+# package file or signature -> "name<TAB>arch<TAB>version_revision"; nothing for any other asset
+parse_asset() { # file name
+    local f="$1" base rest arch ver name
+    case "$f" in
+        *.xbps.sig2) base="${f%.xbps.sig2}" ;;
+        *.xbps.sig)  base="${f%.xbps.sig}" ;;
+        *.xbps)      base="${f%.xbps}" ;;
+        *)           return 1 ;;
+    esac
+    arch="${base##*.}"; rest="${base%.*}"
+    ver="${rest##*-}"; name="${rest%-*}"
+    case "$ver" in [0-9]*_[0-9]*) ;; *) return 1 ;; esac
+    [ -n "$name" ] && [ "$name" != "$rest" ] || return 1
+    printf '%s\t%s\t%s\n' "$name" "$arch" "$ver"
+}
+
+# every asset that is a package file: "name<TAB>arch<TAB>ver<TAB>asset"
+pkg_assets=""
+for n in "${!ON_RELEASE[@]}"; do
+    p="$(parse_asset "$n")" && pkg_assets="$pkg_assets$p$TAB$n"$'\n'
+done
+if [ -z "$pkg_assets" ]; then say "no package files on the release, nothing to prune"; exit 0; fi
+
+xb_prepare_offline
+deleted=0; kept_all=0
+while IFS="$TAB" read -r name arch; do
+    [ -n "$name" ] || continue
+    mapfile -t vers < <(printf '%s' "$pkg_assets" | awk -F"$TAB" -v n="$name" -v a="$arch" '$1 == n && $2 == a { print $3 }' | sort -uV)
+    [ "${#vers[@]}" -gt "$KEEP_VERSIONS" ] || continue
+    indexed="$(XBPS_ARCH="$arch" xb_own_pkgver "$BIN" "$name")"
+    indexed="${indexed#"$name"-}"
+    if [ -z "$indexed" ]; then
+        warn "$name ($arch): xbps could not say which version the index points to, keeping all ${#vers[@]} versions"
+        kept_all=$((kept_all + 1)); continue
+    fi
+    keep=" $indexed "
+    for v in "${vers[@]: -$KEEP_VERSIONS}"; do keep="$keep$v "; done
+    for v in "${vers[@]}"; do
+        case "$keep" in *" $v "*) continue ;; esac
+        for suffix in .xbps .xbps.sig2 .xbps.sig; do
+            a="$name-$v.$arch$suffix"
+            [ -n "${ON_RELEASE[$a]+x}" ] || continue
+            say "deleting $a"
+            if run "$GH" release delete-asset "$RELEASE_TAG" "$a" -y; then deleted=$((deleted + 1)); unset 'ON_RELEASE[$a]'
+            else warn "could not delete $a"; fi
+        done
+    done
+done < <(printf '%s' "$pkg_assets" | awk -F"$TAB" '{ print $1 "\t" $2 }' | sort -u)
+
+say "pruned $deleted old file(s); the release now has about ${#ON_RELEASE[@]} asset(s)"
+if [ "${#ON_RELEASE[@]}" -gt "$ASSET_WARN" ]; then
+    warn "the release has ${#ON_RELEASE[@]} assets and GitHub stops at 1000: lower KEEP_VERSIONS or look for what keeps growing"
+fi
+exit 0

@@ -62,6 +62,7 @@ touch .failed   # NOT truncated: the workflow clears it first (lint failures are
     echo "autobuild report"
     echo "date:   $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
     [ -n "$GITHUB_SERVER_URL" ] && echo "run:    $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+    echo "void-packages: pending"   # filled in at the end: the checkout is only cloned/updated by the first build
     echo
 } > "$REPORT"
 
@@ -323,6 +324,13 @@ for f in "$TO_BUILD_DIR"/*; do
         build_pkg "$arch" "$pkg"
     done
 done
+
+# which void-packages commit these builds used (builder takes the newest each run): needed to reproduce or bisect a build
+void_rev="$(git -c safe.directory='*' -C "${VOID_PACKAGES:-./void-packages}" log -1 --format='%H (%cs)' 2>/dev/null)"
+[ -n "$void_rev" ] || void_rev="unknown"
+sed -i "s|^void-packages: pending|void-packages: $void_rev|" "$REPORT"
+say "void-packages commit: $void_rev"
+[ -n "$GITHUB_STEP_SUMMARY" ] && echo "void-packages commit: $void_rev" >> "$GITHUB_STEP_SUMMARY"
 
 say "done. failed: $(tr '\n' ',' < .failed)"
 exit 0

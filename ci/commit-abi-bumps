@@ -6,6 +6,8 @@
 # finds the package still stale and bumps again (the cooldown only counts pushed commits).
 # Env: BRANCH (default $GITHUB_REF_NAME)
 : "${BRANCH:=$GITHUB_REF_NAME}"
+# shellcheck source=ci/lib-git.sh
+. "${BASH_SOURCE%/*}/lib-git.sh"
 [ -s .abi_bumped ] || { echo "commit-abi-bumps: nothing to commit"; exit 0; }
 git config user.name >/dev/null || git config user.name "repo-bot"
 git config user.email >/dev/null || git config user.email "repo-bot@users.noreply.github.com"
@@ -14,7 +16,7 @@ for p in $pkgs; do git add -- "pkgs/$p/template"; done
 git diff --cached --quiet && { echo "commit-abi-bumps: no template changed"; exit 0; }
 git commit -q -m "[abi-rebuild] ${pkgs% }" -m "$(cat .abi_bumped)"
 for i in 1 2 3 4; do
-    if git pull -q --rebase --autostash origin "$BRANCH" && git push -q origin "HEAD:$BRANCH"; then echo "commit-abi-bumps: pushed"; exit 0; fi
+    if git_auth pull -q --rebase --autostash origin "$BRANCH" && git_auth push -q origin "HEAD:$BRANCH"; then echo "commit-abi-bumps: pushed"; exit 0; fi
     sleep $((i * 3))
 done
 echo "::warning::could not push the [abi-rebuild] commit; this run still builds the bumped revision"

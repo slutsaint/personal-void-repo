@@ -28,6 +28,8 @@
 : "${SMOKE_FILE:=${BASH_SOURCE%/*}/smoke}"
 : "${ROOT_PREFIX:=}"
 BIN="$(realpath -m "$REPO_DIR")/binpkgs"   # absolute: xbps-install -R wants a full path
+# shellcheck source=ci/lib-untrusted.sh
+. "${BASH_SOURCE%/*}/lib-untrusted.sh"   # untrusted(): upstream code never runs as root
 
 say()  { echo "test-packages: $*"; }
 rep()  { echo "$*" >> "$REPORT"; }
@@ -87,7 +89,7 @@ for p in "${PKGS[@]}"; do
         [ -n "$f" ] || continue
         [ -f "$ROOT_PREFIX$f" ] && [ ! -L "$ROOT_PREFIX$f" ] || continue
         [ "$(head -c4 "$ROOT_PREFIX$f" 2>/dev/null | tail -c3)" = "ELF" ] || continue
-        m="$(ldd "$ROOT_PREFIX$f" 2>&1 | grep 'not found' | head -n 2 | tr '\n' ' ')"
+        m="$(untrusted ldd "$ROOT_PREFIX$f" 2>&1 | grep 'not found' | head -n 2 | tr '\n' ' ')"
         [ -z "$m" ] || { reject "$p" "$f has unresolved libraries: $m"; break; }
     done < <(xbps-query -f "$p" 2>/dev/null | awk '{print $1}' | grep -E '^/usr/(bin|sbin|lib|lib64|libexec)/')
 done
@@ -138,7 +140,7 @@ if [ -f "$SMOKE_FILE" ]; then
         case "$kind" in
             file) [ -e "$ROOT_PREFIX$rest" ] || reject "$pkg" "smoke: expected file $rest is missing" ;;
             run)  # shellcheck disable=SC2086
-                  if ! timeout 20 $rest >/dev/null 2>&1; then
+                  if ! untrusted timeout 20 $rest >/dev/null 2>&1; then
                       echo "::warning::smoke: '$rest' did not exit 0 (not blocking; it may need a display)"
                       rep "warning: smoke command failed (not blocking): $rest"
                   fi ;;
